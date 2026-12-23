@@ -1,0 +1,68 @@
+// Roku/NowTV WebView PoC config (JSONC - comments allowed).
+// The values below are the defaults. This file is read-only for the code:
+// edit it by hand. The console's toggles are kept locally on the device.
+{
+  "version": 1,
+
+  "network": {
+    // The name the DNS hijack points at this PC.
+    "hostname": "www.live.bbctvapps.co.uk",
+    // Public HTTP port site.py listens on (HTTPS is always 443).
+    // Needs root (or net.ipv4.ip_unprivileged_port_start=0).
+    "port": 80,
+    // Internal port of the webview dev server that site.py forwards to.
+    "backendPort": 3002
+  },
+
+  "setup": {
+    // true: setup.sh also runs appstore/deploy.sh on the NowTV IP.
+    "installAppstore": true
+  },
+
+  "device": {
+    // Optional, applied from the root shell after the exploit (no remote).
+    // ecpMode: "" (leave) | "limited" | "permissive" | "default"
+    //          takes effect after Application restarts.
+    "ecpMode": "",
+    // developerMode: "" (leave) | "on" (rekey via genkey on :8080) |
+    //                "off" (not supported, use device settings).
+    "developerMode": "",
+    // App id setup.sh launches over ECP (the BBC Sounds wrapper); "" = don't.
+    "launchApp": "581836",
+    // Send ECP Home once the exploit session is done (the root shell survives).
+    "goHome": true,
+    // Device-side watchdog: relaunch the console after root and keep re-opening
+    // it for the rest of the boot (it pins the hostname in /etc/hosts so a dead
+    // DNS still opens the console, not BBC Sounds).
+    "consoleWatch": false
+  },
+
+  // Start the exploit chain as soon as the console page loads.
+  "autoRun": false,
+
+  // Extra output in the console and in setup.sh (same as -v).
+  "verboseLogs": false,
+
+  // Prefix each log line with the time.
+  "timestamps": true,
+
+  // Lines kept in the on-screen log.
+  "logLimit": 500,
+
+  // PC LAN address the drop payload connects back to; "" = autodetect.
+  "pcIp": "<pc-ip>",
+
+  "listeners": {
+    // drop/root are required by the exploit and always started.
+    "drop": { "port": 4466 },
+    "root": { "port": 5566 },
+    // Optional root terminal over the network (netshd), off by default.
+    "externalTerm": { "enabled": true, "port": 2325 }
+  },
+
+  "exploit": {
+    // Served by the webview server.
+    "harness": "/exploit/harness.js",
+    "root": "/exploit/root.js"
+  }
+}

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gizzy Store</title>
+<link rel="icon" href="logo.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img class="brandlogo" src="logo.png" alt="">
+    <h1>Gizzy Store</h1>
+  </div>
+  <div id="status" class="status">connecting&hellip;</div>
+</header>
+
+<main>
+  <section id="auth" class="card hidden">
+    <h2>Unlock</h2>
+    <p class="muted">Enter the PIN shown on the TV by the Gizzy Store channel, or the
+      store token from <code>/nvram/appstore/token</code>.</p>
+    <form id="authform" class="row">
+      <input id="token" type="password" inputmode="numeric" placeholder="TV PIN or token" autocomplete="current-password">
+      <button type="submit">Unlock</button>
+    </form>
+  </section>
+
+  <section id="lib" class="card hidden">
+    <div class="cardhead">
+      <h2>Library</h2>
+      <button id="refresh" class="ghost">Refresh</button>
+    </div>
+    <ul id="apps"></ul>
+    <p class="muted hint">Roku has one sideload slot: <b>Open</b> installs that app
+      and replaces the running one. Each app's saved data stays on the device.</p>
+    <p id="empty" class="muted hidden">No packages yet. Upload a channel zip below.</p>
+  </section>
+
+  <section id="up" class="card hidden">
+    <h2>Upload package</h2>
+    <div class="row">
+      <input id="file" type="file" accept=".zip,.pkg">
+      <button id="send">Upload</button>
+    </div>
+    <div id="progress" class="progress hidden"><div id="bar"></div></div>
+  </section>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

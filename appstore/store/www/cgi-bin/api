@@ -1,0 +1,638 @@
+#!/tmp/appstore/bin/busybox sh
+# Gizzy Store API - busybox httpd CGI.
+# Routes come from PATH_INFO (/cgi-bin/api/apps) or ?action=apps.
+# Every action requires the shared token: ?t=<token>.
+#
+# A Roku has a single sideload slot (`dev`), so the library keeps many
+# packages and this API swaps the active one: installing a package replaces
+# the running dev channel, and its per-app data (keyed by plugin id) is kept.
+NVRAM=${STORE_NVRAM:-/nvram}
+AC=${STORE_ROOT:-$NVRAM/appstore}
+BB=${STORE_BB:-/tmp/appstore/bin/busybox}
+[ -x "$BB" ] || BB=/bin/busybox
+LIB=$AC/library
+ICOND=$AC/icons
+RT=${STORE_RUNTIME:-/tmp/appstore}
+TOKEN_FILE=$AC/token
+PIN_FILE=$AC/pin
+[ -f "$AC/store.conf" ] && . "$AC/store.conf"
+PORT=${PORT:-18080}
+MAX=${MAX_UPLOAD:-67108864}
+# Donor channel ids usable as extra app slots (space separated).  A package
+# copied over /nvram/plugins/<id>.zip runs under that channel id after
+# patch6 bypasses the dev-plugin gate, while the store keeps the dev slot.
+SLOTS=${SLOTS:-}
+# Refuse new packages below this much free space on /nvram (20 MB).
+MIN_FREE=${MIN_FREE:-20971520}
+ECP=${ECP:-http://127.0.0.1:8060}
+DEVCGI_HOME=${DEVCGI_HOME:-/www}
+INCOMING=$NVRAM/incoming
+
+TMPD=/tmp/store.$$
+"$BB" mkdir -p "$TMPD"
+trap '"$BB" rm -rf "$TMPD"' EXIT
+
+# ---------------------------------------------------------------- helpers ---
+free_bytes() {
+    "$BB" df -k "$1" 2>/dev/null | "$BB" awk 'NR==2 {print $4 * 1024}'
+}
+
+json_str() {
+    printf '"%s"' "$("$BB" printf '%s' "$1" |
+        "$BB" sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+        "$BB" tr -d '\001-\037')"
+}
+
+qs_get() {
+    # qs_get KEY -> URL-encoded value on stdout
+    q=$QUERY_STRING
+    while [ -n "$q" ]; do
+        case "$q" in
+            *=*) k=${q%%=*}; rest=${q#*=} ;;
+            *)   k=$q; rest= ;;
+        esac
+        case "$rest" in
+            *'&'*) v=${rest%%&*}; q=${rest#*&} ;;
+            *)     v=$rest; q= ;;
+        esac
+        if [ "$k" = "$1" ]; then
+            printf '%s' "$v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+json() {
+    printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1"
+}
+
+ok()  { json "{\"ok\":true${1:+,$1}}"; exit 0; }
+fail() { json "{\"ok\":false,\"error\":$(json_str "$1")}"; exit 0; }
+
+safe_id() {
+    case "$1" in
+        ''|.*|*/*|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    return 0
+}
+
+safe_name() {
+    case "$1" in
+        ''|.*|*/*|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    case "$1" in
+        *.zip|*.pkg) return 0 ;;
+    esac
+    return 1
+}
+
+pkg_title() {
+    t=""
+    d=$TMPD/meta
+    "$BB" rm -rf "$d"; "$BB" mkdir -p "$d"
+    if "$BB" unzip -o -q "$1" manifest -d "$d" 2>/dev/null && [ -f "$d/manifest" ]; then
+        t=$("$BB" sed -n 's/^title=//p' "$d/manifest" | "$BB" head -1)
+    fi
+    "$BB" rm -rf "$d"
+    [ -n "$t" ] && printf '%s' "$t" || printf '%s' "${1##*/}"
+}
+
+# Which library package is the active dev channel?  The installer records the
+# uploaded filename in dev.zip.metadata.json; fall back to a hash compare.
+active_pkg() {
+    md=$INCOMING/dev.zip.metadata.json
+    if [ -f "$md" ]; then
+        n=$("$BB" sed -n 's/.*"archiveFilename":"\([^"]*\)".*/\1/p' "$md" | "$BB" head -1)
+        if [ -n "$n" ] && [ -f "$LIB/$n" ]; then
+            printf '%s' "$n"; return 0
+        fi
+    fi
+    [ -f "$INCOMING/dev.zip" ] || return 1
+    h=$("$BB" md5sum "$INCOMING/dev.zip" 2>/dev/null | "$BB" cut -d' ' -f1)
+    [ -n "$h" ] || return 1
+    for p in "$LIB"/*.zip "$LIB"/*.pkg; do
+        [ -f "$p" ] || continue
+        if [ "$("$BB" md5sum "$p" 2>/dev/null | "$BB" cut -d' ' -f1)" = "$h" ]; then
+            printf '%s' "${p##*/}"; return 0
+        fi
+    done
+    return 1
+}
+
+# Extract (once) a package's channel poster into the icon cache.  The cache
+# lives in /nvram so icons survive reboots; files are <name> plus <name>.ct.
+ensure_icon() {
+    n=$1; pkg=$LIB/$n
+    [ -f "$ICOND/$n" ] && [ -f "$ICOND/$n.ct" ] && return 0
+    d=$TMPD/icon
+    "$BB" rm -rf "$d"; "$BB" mkdir -p "$d"
+    "$BB" unzip -o -q "$pkg" manifest -d "$d" 2>/dev/null || return 1
+    p=""
+    for k in mm_icon_focus_fhd mm_icon_focus_hd mm_icon_focus_sd; do
+        [ -n "$p" ] || p=$("$BB" sed -n "s/^$k=//p" "$d/manifest" | "$BB" head -1)
+    done
+    [ -n "$p" ] || return 1
+    p=${p#pkg:/}
+    "$BB" unzip -o -q "$pkg" "$p" -d "$d" 2>/dev/null || return 1
+    [ -f "$d/$p" ] || return 1
+    ct=application/octet-stream
+    case "$p" in
+        *.png) ct=image/png ;;
+        *.jpg|*.jpeg) ct=image/jpeg ;;
+        *.gif) ct=image/gif ;;
+        *.webp) ct=image/webp ;;
+        *.bmp) ct=image/bmp ;;
+    esac
+    "$BB" mkdir -p "$ICOND"
+    "$BB" cp -f "$d/$p" "$ICOND/$n"
+    printf '%s\n' "$ct" > "$ICOND/$n.ct"
+    return 0
+}
+
+# Mapping of a donor slot to a library package (kept in /nvram/appstore/slots).
+slot_map() {
+    "$BB" cat "$AC/slots/$1.name" 2>/dev/null | "$BB" head -1
+}
+
+slot_list() {
+    first=1
+    printf '['
+    for s in $SLOTS; do
+        [ $first = 1 ] || printf ','
+        first=0
+        printf '{"id":%s,"app":%s}' \
+            "$(json_str "$s")" "$(json_str "$(slot_map "$s")")"
+    done
+    printf ']'
+}
+
+slot_valid() {
+    case " $SLOTS " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
+# Keep the donor channel's own package so the slot can be handed back.
+slot_backup() {
+    s=$1
+    [ -f "$AC/backup/$s.orig.zip" ] && return 0
+    [ -f "$NVRAM/plugins/$s.zip" ] || return 0
+    "$BB" mkdir -p "$AC/backup"
+    "$BB" cp -f "$NVRAM/plugins/$s.zip" "$AC/backup/$s.orig.zip"
+}
+
+# Newest mounted pkg: whose manifest title matches $1 (the just-launched app).
+slot_find_dir() {
+    title=$1; best=""
+    for d in /tmp/plugin/*/pkg:; do
+        [ -d "$d" ] || continue
+        t=$("$BB" sed -n 's/^title=//p' "$d/manifest" 2>/dev/null | "$BB" head -1)
+        [ "$t" = "$title" ] || continue
+        if [ -z "$best" ] || [ "$d" -nt "$best" ]; then best=$d; fi
+    done
+    printf '%s' "$best"
+}
+
+pkg_title_file() {
+    "$BB" unzip -p "$1" manifest 2>/dev/null |
+        "$BB" sed -n 's/^title=//p' | "$BB" head -1
+}
+
+# Detach a mounted package by its manifest title, so a new zip copied into the
+# slot is actually what launches next (mounts outlive the channel).
+slot_unmount_title() {
+    [ -n "$1" ] || return 0
+    d=$(slot_find_dir "$1")
+    if [ -n "$d" ]; then
+        "$BB" umount "$d" 2>/dev/null || "$BB" umount -l "$d" 2>/dev/null
+    fi
+}
+
+# Hand a borrowed slot back: unmount the package, restore the donor zip and
+# forget the assignment.  Refuses while the slot is the active app.
+slot_release() {
+    s=$1
+    [ "$(active_app)" = "$s" ] && return 1
+    name=$(slot_map "$s")
+    dir=$("$BB" cat "$AC/slots/$s.dir" 2>/dev/null)
+    if [ -z "$dir" ] && [ -n "$name" ] && [ -f "$LIB/$name" ]; then
+        dir=$(slot_find_dir "$(pkg_title_file "$LIB/$name")")
+    fi
+    if [ -n "$dir" ]; then
+        "$BB" umount "$dir" 2>/dev/null || "$BB" umount -l "$dir" 2>/dev/null
+    fi
+    if [ -f "$AC/backup/$s.orig.zip" ]; then
+        "$BB" cp -f "$AC/backup/$s.orig.zip" "$NVRAM/plugins/$s.zip"
+    else
+        "$BB" rm -f "$NVRAM/plugins/$s.zip"
+    fi
+    "$BB" rm -f "$AC/slots/$s.name" "$AC/slots/$s.dir" "$AC/slots/$s.restore"
+    return 0
+}
+
+# Installed channels from ECP (/query/apps) as JSON.  Donor slots are hidden
+# (they are our own temporary installs) and so is the sideloaded dev channel.
+list_channels() {
+    "$BB" wget -q -O "$TMPD/channels.xml" "$ECP/query/apps" 2>/dev/null
+    first=1
+    printf '['
+    while IFS= read -r line; do
+        id=$(printf '%s' "$line" | "$BB" sed -n 's/.*<app id="\([^"]*\)".*/\1/p')
+        title=$(printf '%s' "$line" | "$BB" sed -n 's/.*>\([^<]*\)<\/app>.*/\1/p')
+        [ -n "$id" ] || continue
+        [ "$id" = dev ] && continue
+        case " $SLOTS " in *" $id "*) continue ;; esac
+        [ $first = 1 ] || printf ','
+        first=0
+        printf '{"id":%s,"title":%s}' "$(json_str "$id")" "$(json_str "$title")"
+    done < "$TMPD/channels.xml"
+    printf ']'
+}
+
+list_apps() {
+    act=$(active_pkg 2>/dev/null || true)
+    alib=$(active_lib)
+    aid=$(active_app)
+    first=1
+    printf '['
+    for f in "$LIB"/*.zip "$LIB"/*.pkg; do
+        [ -f "$f" ] || continue
+        n=${f##*/}
+        sz=$("$BB" wc -c < "$f" 2>/dev/null)
+        ac=false; [ "$n" = "$act" ] && ac=true
+        ic=false; [ -f "$ICOND/$n" ] && ic=true
+        sl=""
+        for s in $SLOTS; do
+            [ "$(slot_map "$s")" = "$n" ] && { sl=$s; break; }
+        done
+        run=false; [ -n "$sl" ] && [ "$sl" = "$aid" ] && run=true
+        lb=false; [ "$n" = "$alib" ] && lb=true
+        [ $first = 1 ] || printf ','
+        first=0
+        printf '{"name":%s,"title":%s,"size":%s,"active":%s,"icon":%s,"slot":%s,"running":%s,"lib":%s}' \
+            "$(json_str "$n")" "$(json_str "$(pkg_title "$f")")" "${sz:-0}" \
+            "$ac" "$ic" "$(json_str "$sl")" "$run" "$lb"
+    done
+    printf ']'
+}
+
+active_app() {
+    "$BB" wget -q -O - "$ECP/query/active-app" 2>/dev/null |
+        "$BB" sed -n 's/.*<app id="\([^"]*\)".*/\1/p' | "$BB" head -1
+}
+
+# Library package currently installed in the separate devlib slot.
+active_lib() {
+    "$BB" cat "$AC/devlib.name" 2>/dev/null | "$BB" head -1
+}
+
+active_title() {
+    "$BB" wget -q -O - "$ECP/query/active-app" 2>/dev/null |
+        "$BB" tr -d '\r\n' |
+        "$BB" sed -n 's/.*<app [^>]*>\([^<]*\)<\/app>.*/\1/p' | "$BB" head -1
+}
+
+ecp_post() {
+    "$BB" wget -q -O "$TMPD/ecp.out" --post-data='' "$ECP$1" 2>/dev/null
+}
+
+# -------------------------------------------------------------- auth gate ---
+# The on-TV store channel talks to this daemon over loopback, so requests from
+# 127.0.0.1 are trusted.  Everything else (the web UI on the LAN) needs either
+# the persistent token or the PIN the TV shows on each launch.
+TOKEN=$(qs_get t 2>/dev/null || true)
+LOCAL=0
+case "${REMOTE_ADDR:-}" in
+    127.0.0.1|::1) LOCAL=1 ;;
+esac
+AUTH_OK=0
+[ "$LOCAL" = 1 ] && AUTH_OK=1
+if [ "$AUTH_OK" != 1 ] && [ -n "$TOKEN" ]; then
+    [ -f "$TOKEN_FILE" ] && [ "$TOKEN" = "$("$BB" cat "$TOKEN_FILE")" ] && AUTH_OK=1
+    [ -f "$PIN_FILE" ] && [ "$TOKEN" = "$("$BB" cat "$PIN_FILE")" ] && AUTH_OK=1
+fi
+[ "$AUTH_OK" = 1 ] || fail "unauthorized"
+
+# ----------------------------------------------------------------- actions ---
+ACT=${PATH_INFO#/}
+[ -n "$ACT" ] || ACT=$(qs_get action 2>/dev/null || true)
+[ -n "$ACT" ] || ACT=status
+
+case "$ACT" in
+pin)
+    # The TV channel posts the PIN it displays; the web UI accepts it as `t`.
+    [ "$LOCAL" = 1 ] || fail "loopback only"
+    p=$(qs_get pin 2>/dev/null || true)
+    case "$p" in ''|*[!0-9]*) fail "pin must be digits" ;; esac
+    [ ${#p} -ge 4 ] && [ ${#p} -le 12 ] || fail "pin must be 4-12 digits"
+    printf '%s\n' "$p" > "$PIN_FILE" && "$BB" chmod 600 "$PIN_FILE" ||
+        fail "could not store pin"
+    ok "\"pin\":true"
+    ;;
+log)
+    # Debug log from the TV channel (loopback only): /tmp/appstore/run/ui.log
+    [ "$LOCAL" = 1 ] || fail "loopback only"
+    m=$(qs_get msg 2>/dev/null || true)
+    L=${STORE_UI_LOG:-/tmp/appstore/run/ui.log}
+    "$BB" mkdir -p "${L%/*}" 2>/dev/null
+    printf '%s %s\n' "$("$BB" date '+%H:%M:%S')" "$m" >> "$L" 2>/dev/null
+    sz=$("$BB" wc -c < "$L" 2>/dev/null)
+    if [ "${sz:-0}" -gt 262144 ]; then
+        "$BB" tail -n 500 "$L" > "$L.tmp" 2>/dev/null && "$BB" mv -f "$L.tmp" "$L"
+    fi
+    ok
+    ;;
+apps)
+    avail=$(free_bytes "$NVRAM")
+    ok "\"apps\":$(list_apps),\"slots\":$(slot_list),\"free\":${avail:-0},\"min_free\":$MIN_FREE"
+    ;;
+slots)
+    ok "\"slots\":$(slot_list)"
+    ;;
+channels)
+    ok "\"channels\":$(list_channels)"
+    ;;
+helper_job)
+    # Read by the helper channel (loopback).
+    [ "$LOCAL" = 1 ] || fail "loopback only"
+    if [ -f "$AC/helper.job" ]; then
+        printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n'
+        "$BB" cat "$AC/helper.job"
+        printf '\n'
+        exit 0
+    fi
+    fail "no job"
+    ;;
+helper_job_set)
+    # Queued by the web UI / TV channel before installing the helper.
+    mode=$(qs_get mode 2>/dev/null || true)
+    app=$(qs_get app 2>/dev/null || true)
+    case "$mode" in save|restore|clear) ;; *) fail "mode must be save, restore or clear" ;; esac
+    safe_id "$app" || fail "bad app name"
+    printf '{"mode":"%s","app":"%s"}\n' "$mode" "$app" > "$AC/helper.job"
+    ok "\"job\":$(json_str "$mode $app")"
+    ;;
+helper_snapshot)
+    [ "$LOCAL" = 1 ] || fail "loopback only"
+    app=$(qs_get app 2>/dev/null || true)
+    safe_id "$app" || fail "bad app name"
+    f=$AC/data/$app/registry.json
+    [ -f "$f" ] || fail "no snapshot for $app"
+    printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n'
+    "$BB" cat "$f"
+    printf '\n'
+    exit 0
+    ;;
+helper_report)
+    # The on-device helper channel dumps/restores the shared devlib registry
+    # through roRegistry; the dump arrives as the POST body.
+    [ "$LOCAL" = 1 ] || fail "loopback only"
+    name=$(qs_get name 2>/dev/null || true)
+    safe_id "$name" || fail "bad name"
+    case "$name" in
+        *_restored|*_cleared) ;;  # completion marker, nothing to store
+        *) "$BB" mkdir -p "$AC/data/$name"; "$BB" cat > "$AC/data/$name/registry.json" ;;
+    esac
+    "$BB" rm -f "$AC/helper.job"
+    ok "\"saved\":$(json_str "$name"),\"size\":$("$BB" wc -c < "$AC/data/$name/registry.json")"
+    ;;
+uilog)
+    # Recent debug lines from the TV channel (tail as one JSON string).
+    L=${STORE_UI_LOG:-/tmp/appstore/run/ui.log}
+    txt=""
+    [ -f "$L" ] && txt=$("$BB" tail -n 200 "$L" 2>/dev/null | "$BB" tr '\n' '|')
+    ok "\"log\":$(json_str "$txt")"
+    ;;
+status)
+    npk=0
+    for f in "$LIB"/*.zip "$LIB"/*.pkg; do [ -f "$f" ] && npk=$((npk + 1)); done
+    pin_set=false; [ -f "$PIN_FILE" ] && pin_set=true
+    avail=$(free_bytes "$NVRAM")
+    ok "\"free\":${avail:-0},\"min_free\":$MIN_FREE,\"active\":$(json_str "$(active_app)"),\"active_title\":$(json_str "$(active_title)"),\"active_package\":$(json_str "$(active_pkg 2>/dev/null || true)"),\"port\":$PORT,\"packages\":$npk,\"pin_set\":$pin_set"
+    ;;
+icon)
+    name=$(qs_get name 2>/dev/null || true)
+    safe_name "$name" || fail "bad package name"
+    [ -f "$LIB/$name" ] || fail "package not found"
+    ensure_icon "$name" || fail "no icon in package"
+    printf 'Content-Type: %s\r\nCache-Control: max-age=300\r\n\r\n' \
+        "$("$BB" cat "$ICOND/$name.ct")"
+    "$BB" cat "$ICOND/$name"
+    exit 0
+    ;;
+upload)
+    name=$(qs_get name 2>/dev/null || true)
+    safe_name "$name" || fail "bad package name (use [A-Za-z0-9._-].zip)"
+    [ "$REQUEST_METHOD" = POST ] || fail "POST required"
+    avail=$(free_bytes "$LIB")
+    [ "${avail:-0}" -ge "$MIN_FREE" ] ||
+        fail "not enough space: $(( ${avail:-0} / 1048576 )) MB free, need $(( MIN_FREE / 1048576 )) MB"
+    tmp=$LIB/.$name.part
+    "$BB" head -c "$MAX" > "$tmp" || { "$BB" rm -f "$tmp"; fail "write failed"; }
+    sz=$("$BB" wc -c < "$tmp" 2>/dev/null)
+    if [ -z "$sz" ] || [ "$sz" -lt 100 ]; then
+        "$BB" rm -f "$tmp"; fail "empty or truncated upload"
+    fi
+    if [ "$("$BB" head -c 2 "$tmp")" != "PK" ]; then
+        "$BB" rm -f "$tmp"; fail "not a zip package"
+    fi
+    "$BB" mv -f "$tmp" "$LIB/$name"
+    "$BB" rm -f "$ICOND/$name" "$ICOND/$name.ct"
+    ok "\"name\":$(json_str "$name"),\"size\":$sz"
+    ;;
+delete)
+    name=$(qs_get name 2>/dev/null || true)
+    safe_name "$name" || fail "bad package name"
+    [ -f "$LIB/$name" ] || fail "package not found"
+    "$BB" rm -f "$LIB/$name" "$ICOND/$name" "$ICOND/$name.ct"
+    ok
+    ;;
+install|install_lib)
+    # install: replaces the single dev slot (the store itself).
+    # install_lib: installs into the separate "devlib" slot, so the store
+    # keeps running in dev while another app is opened.
+    name=$(qs_get name 2>/dev/null || true)
+    safe_name "$name" || fail "bad package name"
+    pkg=$LIB/$name
+    [ -f "$pkg" ] || fail "package not found: $name"
+    autolaunch=$(qs_get launch 2>/dev/null || true)
+    case "$autolaunch" in 0|1) ;; *) autolaunch=1 ;; esac
+    track=$(qs_get track 2>/dev/null || true)
+    if [ "$ACT" = install_lib ]; then mode=InstallLib; else mode=Install; fi
+    avail=$(free_bytes "$NVRAM")
+    [ "${avail:-0}" -ge "$MIN_FREE" ] ||
+        fail "not enough space: $(( ${avail:-0} / 1048576 )) MB free, need $(( MIN_FREE / 1048576 )) MB"
+    "$BB" rm -f "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" 2>/dev/null
+
+    if [ "${INSTALL_METHOD:-auto}" = curl ] && command -v curl >/dev/null 2>&1; then
+        out=$(curl -s --digest -u rokudev:rokudev -m 120 -H "Expect:" \
+            -F "mysubmit=$mode" -F "dev_autolaunch=$autolaunch" \
+            -F "archive=@$pkg" \
+            "http://127.0.0.1:80/plugin_install" 2>&1)
+    else
+        # Build the multipart body once.
+        b="----store$$$("$BB" date +%s)"
+        body=$TMPD/body
+        {
+            printf '%s\r\n' "--$b"
+            printf 'Content-Disposition: form-data; name="mysubmit"\r\n\r\n'
+            printf '%s\r\n' "$mode"
+            printf '%s\r\n' "--$b"
+            printf 'Content-Disposition: form-data; name="dev_autolaunch"\r\n\r\n'
+            printf '%s\r\n' "$autolaunch"
+            printf '%s\r\n' "--$b"
+            printf 'Content-Disposition: form-data; name="archive"; filename="%s"\r\n' "$name"
+            printf 'Content-Type: application/octet-stream\r\n\r\n'
+            "$BB" cat "$pkg"
+            printf '\r\n%s\r\n' "--$b--"
+        } > "$body"
+        len=$("$BB" wc -c < "$body")
+
+        # Digest auth for the dev server (realm/user/pass rokudev).  The
+        # nonce is only in the 401 response headers; busybox wget -S prints
+        # just the status line, so fetch the challenge with nc.
+        # Note: /nvram/mongoose/.htpasswd is NOT the Digest HA1; the working
+        # HA1 is md5("rokudev:rokudev:rokudev").
+        printf 'GET /plugin_install HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
+            "$BB" timeout 15 "$BB" nc 127.0.0.1 80 > "$TMPD/chal" 2>/dev/null || true
+        nonce=$("$BB" sed -n 's/.*nonce="\([^"]*\)".*/\1/p' "$TMPD/chal" | "$BB" head -1)
+        qop=$("$BB" sed -n 's/.*qop="\([^"]*\)".*/\1/p' "$TMPD/chal" | "$BB" head -1)
+        HA1=$(printf 'rokudev:rokudev:rokudev' | "$BB" md5sum | "$BB" cut -d' ' -f1)
+        HA2=$(printf 'POST:/plugin_install' | "$BB" md5sum | "$BB" cut -d' ' -f1)
+        cnonce="$("$BB" date +%s)$$"
+        ncount=00000001
+        AUTH=""
+        if [ -n "$nonce" ]; then
+            if [ -n "$qop" ]; then
+                resp=$(printf '%s:%s:%s:%s:auth:%s' "$HA1" "$nonce" "$ncount" \
+                    "$cnonce" "$HA2" | "$BB" md5sum | "$BB" cut -d' ' -f1)
+                AUTH="Digest username=\"rokudev\", realm=\"rokudev\", nonce=\"$nonce\", uri=\"/plugin_install\", qop=auth, nc=$ncount, cnonce=\"$cnonce\", response=\"$resp\""
+            else
+                resp=$(printf '%s:%s:%s' "$HA1" "$nonce" "$HA2" |
+                    "$BB" md5sum | "$BB" cut -d' ' -f1)
+                AUTH="Digest username=\"rokudev\", realm=\"rokudev\", nonce=\"$nonce\", uri=\"/plugin_install\", response=\"$resp\""
+            fi
+        fi
+
+        # Send the request directly with busybox nc: it copies stdin to the
+        # socket byte-for-byte.  (wget --post-file truncates at the first NUL,
+        # and this busybox httpd was built without reverse-proxy support.)
+        {
+            printf 'POST /plugin_install HTTP/1.0\r\n'
+            [ -n "$AUTH" ] && printf 'Authorization: %s\r\n' "$AUTH"
+            printf 'Host: 127.0.0.1\r\n'
+            printf 'Content-Type: multipart/form-data; boundary=%s\r\n' "$b"
+            printf 'Content-Length: %s\r\n' "$len"
+            printf 'Connection: close\r\n'
+            printf '\r\n'
+            "$BB" cat "$body"
+        } | "$BB" timeout 60 "$BB" nc 127.0.0.1 80 > "$TMPD/resp" 2> "$TMPD/err"
+        # The installer page embeds params JSON with a "messages" array (e.g.
+        # "Identical to previous version -- not replacing."). Prefer that
+        # concise message over the stripped HTML chrome.
+        msg=$("$BB" sed -n 's/.*"messages":\[{"text":"\([^"]*\)".*/\1/p' "$TMPD/resp" 2>/dev/null |
+            "$BB" head -1)
+        out=$("$BB" sed -e 's/<[^>]*>/ /g' "$TMPD/resp" 2>/dev/null |
+            "$BB" tr -s ' \t\r\n' ' ')
+        [ -n "$msg" ] && out=$msg
+        [ -s "$TMPD/err" ] && out="$out $("$BB" cat "$TMPD/err")"
+    fi
+
+    status_txt=""
+    if [ -f "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" ]; then
+        status_txt=$("$BB" cat "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" 2>/dev/null |
+            "$BB" tr -s ' \t\r\n' ' ')
+    fi
+    short=$(printf '%s' "$out" | "$BB" cut -c1-500)
+    if [ "$ACT" = install_lib ]; then
+        [ "$track" != 0 ] && printf '%s\n' "$name" > "$AC/devlib.name"
+        [ "$autolaunch" = 1 ] && ecp_post /launch/devlib
+    fi
+    ok "\"output\":$(json_str "$short"),\"dev_status\":$(json_str "$status_txt"),\"active\":$(json_str "$(active_app)"),\"active_package\":$(json_str "$(active_pkg 2>/dev/null || true)"),\"active_lib\":$(json_str "$(active_lib)")"
+    ;;
+launch_lib)
+    ecp_post /launch/devlib
+    ok "\"active\":$(json_str "$(active_app)"),\"active_title\":$(json_str "$(active_title)")"
+    ;;
+switch_app)
+    # Snapshot the current devlib app, restore the target's snapshot, install
+    # and launch the target.  Detached; progress via switch_status.
+    name=$(qs_get name 2>/dev/null || true)
+    safe_name "$name" || fail "bad package name"
+    [ -f "$LIB/$name" ] || fail "package not found: $name"
+    [ -f "$RT/switchapp.sh" ] || fail "switchapp.sh missing"
+    "$BB" setsid "$BB" sh "$RT/switchapp.sh" "$name" >/dev/null 2>&1 < /dev/null &
+    ok "\"started\":$(json_str "$name")"
+    ;;
+delete_data)
+    # Clear the app's saved registry values (through the helper) and drop its
+    # snapshot.  Detached; progress via switch_status.
+    name=$(qs_get name 2>/dev/null || true)
+    safe_name "$name" || fail "bad package name"
+    [ -f "$RT/switchapp.sh" ] || fail "switchapp.sh missing"
+    "$BB" setsid "$BB" sh "$RT/switchapp.sh" "delete:$name" >/dev/null 2>&1 < /dev/null &
+    ok "\"started\":\"delete $(json_str "$name")\""
+    ;;
+switch_status)
+    f=$AC/run/switch.status
+    txt=""
+    [ -f "$f" ] && txt=$("$BB" cat "$f" | "$BB" tr '\n' '|')
+    ok "\"status\":$(json_str "$txt")"
+    ;;
+slot_install)
+    # Borrow a donor channel slot: back up its package, put a library app in
+    # its place, launch it.  slot_release (or slotwatch.sh) restores it.
+    name=$(qs_get name 2>/dev/null || true)
+    slot=$(qs_get slot 2>/dev/null || true)
+    safe_name "$name" || fail "bad package name"
+    [ -f "$LIB/$name" ] || fail "package not found: $name"
+    slot_valid "$slot" || fail "slot not configured: $slot"
+    cur=$(slot_map "$slot")
+    if [ -n "$cur" ] && [ "$cur" != "$name" ]; then
+        fail "slot $slot is assigned to $cur (release it first)"
+    fi
+    avail=$(free_bytes "$NVRAM")
+    [ "${avail:-0}" -ge "$MIN_FREE" ] || fail "not enough space on /nvram"
+    slot_backup "$slot"
+    # Drop whatever package is currently mounted for this slot.
+    [ -f "$AC/backup/$slot.orig.zip" ] &&
+        slot_unmount_title "$(pkg_title_file "$AC/backup/$slot.orig.zip")"
+    [ -n "$cur" ] && [ -f "$LIB/$cur" ] &&
+        slot_unmount_title "$(pkg_title_file "$LIB/$cur")"
+    "$BB" mkdir -p "$AC/slots"
+    printf '%s\n' "$name" > "$AC/slots/$slot.name"
+    "$BB" cp -f "$LIB/$name" "$NVRAM/plugins/$slot.zip" || fail "could not copy package"
+    l=$(qs_get launch 2>/dev/null || true)
+    if [ "$l" != 0 ]; then
+        ecp_post "/launch/$slot"
+        "$BB" date +%s > "$AC/slots/$slot.restore"
+    fi
+    ok "\"slot\":$(json_str "$slot"),\"name\":$(json_str "$name"),\"active\":$(json_str "$(active_app)")"
+    ;;
+slot_launch)
+    slot=$(qs_get slot 2>/dev/null || true)
+    slot_valid "$slot" || fail "slot not configured: $slot"
+    ecp_post "/launch/$slot"
+    [ -n "$(slot_map "$slot")" ] && "$BB" date +%s > "$AC/slots/$slot.restore"
+    ok "\"slot\":$(json_str "$slot"),\"active\":$(json_str "$(active_app)")"
+    ;;
+slot_release)
+    slot=$(qs_get slot 2>/dev/null || true)
+    slot_valid "$slot" || fail "slot not configured: $slot"
+    if ! slot_release "$slot"; then
+        fail "slot $slot is running; press Home or open another app first"
+    fi
+    ok "\"slot\":$(json_str "$slot"),\"released\":true"
+    ;;
+launch)
+    ecp_post /launch/dev
+    ok "\"active\":$(json_str "$(active_app)"),\"active_title\":$(json_str "$(active_title)")"
+    ;;
+home)
+    ecp_post /keypress/Home
+    ok
+    ;;
+*)
+    fail "unknown action: $ACT"
+    ;;
+esac

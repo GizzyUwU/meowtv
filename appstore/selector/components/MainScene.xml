@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="MainScene" extends="Scene">
+  <interface>
+    <field id="pin" type="string" value="" />
+    <field id="entriesJson" type="string" value="" />
+    <field id="req" type="assocarray" />
+    <field id="result" type="string" value="" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/components/MainScene.brs" />
+  <children>
+    <Rectangle id="bg" width="1280" height="720" color="0x0D1117FF" />
+    <Label id="title" text="Gizzy Store" translation="[48,28]" font="font:LargeBoldSystemFont" color="0xFFFFFFFF" />
+    <Label id="pin" text="" translation="[840,32]" font="font:LargeBoldSystemFont" color="0xF5A524FF" />
+    <Poster id="icon" translation="[48,150]" width="360" height="270" />
+    <LabelList id="list" translation="[460,140]" itemSize="[760,80]" numRows="7" focusable="true" />
+    <Label id="empty" text="" translation="[460,150]" width="760" wrap="true" color="0x8B949EFF" />
+    <Label id="msg" text="" translation="[460,620]" width="760" wrap="true" color="0xF5A524FF" />
+    <Label id="hint" text="Up/Down select    OK open    Back exit" translation="[48,676]" color="0x8B949EFF" />
+  </children>
+</component>

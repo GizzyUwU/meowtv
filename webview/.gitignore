@@ -1,0 +1,14 @@
+node_modules/
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+backups/
+
+# TLS material for the DNS hijack: never publish the private key.
+hijack/*.key
+
+hijack/*.pem
+
+# RPak HMAC key (local only; never commit)
+tools/rpak.key

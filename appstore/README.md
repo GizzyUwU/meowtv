@@ -1,0 +1,79 @@
+# On-device app store
+
+A small app store that runs on the Roku itself, after the root harness from
+the `webview` repo has started. It keeps several sideloaded channel packages,
+accepts uploads over the LAN and installs the one you pick - from the web UI
+on your phone/PC or from the store channel on the TV.
+
+## Why it runs on the device
+
+- A Roku has one sideload slot (`dev`), and a channel cannot install or launch
+  other channels. The store therefore has to be a root daemon + web UI, not a
+  Roku channel.
+- Dev channels do not survive a reboot by themselves: registration is
+  in-memory and the boot prune removes the package unless `libSecurity` is
+  patched again. The store's packages live in `/nvram/appstore` and are
+  reinstalled after each boot.
+
+## Layout
+
+    store/            the device-side daemon + web UI (see store/README.md)
+    selector/         the on-TV store channel (SceneGraph): app list, posters,
+                      and a per-launch PIN that unlocks the web UI
+    selector.sh       build the selector package (and upload it if STORE_TOKEN)
+    patchonly.sh      device script: patch libSecurity, start the store
+    restore.sh        full PC-side chain: harness -> root -> patch -> install
+    deploy.sh         bundle store/ and run restore.sh with STORE_ZIP
+    gizzy-demo.zip    example sideload package
+
+## Usage
+
+With the WebView console running (webview repo) and the device rooted:
+
+    ./deploy.sh                 # deploy the store
+    ./deploy.sh gizzy-demo.zip  # deploy and install a package
+    ./restore.sh gizzy-demo.zip # re-enable a package after a reboot
+
+Then open `http://<device-ip>:18080/` and enter the PIN shown on the TV (or
+the token from `/nvram/appstore/token`). The port is stored in
+`/nvram/appstore/store.conf` (`PORT=...`).
+
+## On-TV store channel
+
+`selector/` is a normal Roku channel (SceneGraph) that talks to the store
+daemon on `127.0.0.1:18080`:
+
+    ./selector.sh                                  # build /tmp/gizzy-store.zip
+    STORE_TOKEN=<token> ./selector.sh               # ... and upload it to the library
+
+Open it once from the web UI (or install it with the API). On launch it:
+
+- generates a fresh 6-digit PIN, shows it on screen and hands it to the daemon
+  (`/cgi-bin/api/pin`); the web UI accepts that PIN instead of the token,
+- lists the packages in the library (hiding the store channel itself), with the
+  selected app's channel poster,
+- opens the selected app (`OK`) in the separate `devlib` slot, so the store stays installed in `dev`,
+- shows "No apps in the library yet" when there is nothing to open.
+
+The official Roku `hello-world.zip` sample has been used to verify that
+ordinary Roku apps install and launch through the channel.
+
+## More than one app at a time (devlib slot)
+
+Roku's dev installer also understands `mysubmit=InstallLib` ("Component
+Library"), which installs a package into a second, independent plugin slot
+named `devlib`. It is not listed in `/query/apps`, but it is a real channel:
+`POST /launch/devlib` starts it, and it runs while the store keeps the `dev`
+slot. The store uses this for its Open button:
+
+- The TV channel asks the daemon to install the selected library package with
+  `InstallLib`, then launches `devlib`.
+- `devlib` holds one app at a time; the library keeps every package, so
+  switching just reinstalls the chosen one.
+- The store remains installed in `dev` and can be relaunched from the Home
+  screen at any time.
+- Verified with Roku's official `hello-world.zip` sample and the Gizzy demo:
+  both ran as `devlib` while `Gizzy Store` stayed installed as `dev`.
+
+Donor slots (replacing an installed channel's package) were an earlier
+experiment; they are unreliable and the TV channel no longer uses them.
