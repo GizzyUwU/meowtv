@@ -44,30 +44,17 @@ for f in launcher.log root.log mtbl.log; do
   [ -f "/tmp/own/$f" ] && $BB cp -f "/tmp/own/$f" "$DATA/run/$f" 2>/dev/null
 done
 
-# --- durable root command endpoint -----------------------------------------
-# Do this BEFORE the store setup: the store runtime is rebuilt from $DATA/www
-# on every store restart, and an installer launch can end this app session.
-#   curl 'http://<device>:18080/cgi-bin/rootcmd?id'
+# No command shell CGI is exposed by the store daemon: apps run on this
+# device and can reach 127.0.0.1:18080.  Drop any legacy rootcmd/pocarm.
 STORE_RT=/proc/1/root/tmp/appstore
 DATA_WWW="$DATA/www"
-$BB mkdir -p "$DATA_WWW/cgi-bin" 2>/dev/null
-$BB cat > "$DATA_WWW/cgi-bin/rootcmd" <<'EOF'
-#!/tmp/appstore/bin/busybox sh
-echo "Content-Type: text/plain"
-echo
-/tmp/appstore/bin/busybox sh -c "$QUERY_STRING" 2>&1
-EOF
-$BB chmod 755 "$DATA_WWW/cgi-bin/rootcmd" 2>/dev/null
-if [ -d "$STORE_RT/www/cgi-bin" ]; then
-  $BB cp -f "$DATA_WWW/cgi-bin/rootcmd" "$STORE_RT/www/cgi-bin/rootcmd" 2>/dev/null
-  $BB chmod 755 "$STORE_RT/www/cgi-bin/rootcmd" 2>/dev/null
-fi
+$BB rm -f "$DATA_WWW/cgi-bin/rootcmd" "$DATA_WWW/cgi-bin/pocarm" \
+    "$STORE_RT/www/cgi-bin/rootcmd" "$STORE_RT/www/cgi-bin/pocarm" 2>/dev/null
 
 # --- local-page flag for BBC Sounds (persist:/poc_local) --------------------
 # The wrapper checks ReadAsciiFile("persist:/poc_local") = "1": the file must
 # hold exactly "1", with NO trailing newline (that was the earlier failure).
-# The arming helper is also a CGI so it can be retried without another root
-# cycle: curl 'http://<device>:18080/cgi-bin/pocarm?arm' (or ?disarm/?status).
+# This is an internal root script only (no CGI).
 $BB cat > "$DATA/pocarm.sh" <<'EOF'
 BB=${1:-/tmp/appstore/bin/busybox}
 MODE=${2:-status}
@@ -107,17 +94,6 @@ esac
 $BB rm -rf "$T"
 EOF
 $BB chmod 644 "$DATA/pocarm.sh" 2>/dev/null
-$BB cat > "$DATA_WWW/cgi-bin/pocarm" <<'EOF'
-#!/tmp/appstore/bin/busybox sh
-echo "Content-Type: text/plain"
-echo
-exec /tmp/appstore/bin/busybox sh /nvram/appstore/pocarm.sh /tmp/appstore/bin/busybox "${QUERY_STRING:-status}" 2>&1
-EOF
-$BB chmod 755 "$DATA_WWW/cgi-bin/pocarm" 2>/dev/null
-if [ -d "$STORE_RT/www/cgi-bin" ]; then
-  $BB cp -f "$DATA_WWW/cgi-bin/pocarm" "$STORE_RT/www/cgi-bin/pocarm" 2>/dev/null
-  $BB chmod 755 "$STORE_RT/www/cgi-bin/pocarm" 2>/dev/null
-fi
 # PC IP: env override, then what root_patch.py left at /nvram/tmp/pc_ip, then
 # the DNS server we were handed (the PC while the hijack is up).
 POC_PC=${POC_PC:-$(cat /nvram/tmp/pc_ip 2>/dev/null)}
@@ -141,14 +117,9 @@ if [ -f "$DATA/setup.sh" ]; then
 else
   echo "store: not installed"
 fi
-# setup.sh recreated the runtime from $DATA/www; make sure the CGIs are there.
-if [ -d "$STORE_RT/www/cgi-bin" ]; then
-  for f in rootcmd pocarm; do
-    [ -f "$DATA_WWW/cgi-bin/$f" ] || continue
-    $BB cp -f "$DATA_WWW/cgi-bin/$f" "$STORE_RT/www/cgi-bin/$f" 2>/dev/null
-    $BB chmod 755 "$STORE_RT/www/cgi-bin/$f" 2>/dev/null
-  done
-fi
+# setup.sh recreated the runtime from $DATA/www; keep the CGIs out.
+$BB rm -f "$DATA_WWW/cgi-bin/rootcmd" "$DATA_WWW/cgi-bin/pocarm" \
+    "$STORE_RT/www/cgi-bin/rootcmd" "$STORE_RT/www/cgi-bin/pocarm" 2>/dev/null
 
 # Best-effort interactive pty shell in this app's namespace.
 $BB mkdir -p /tmp/ptsnew
@@ -172,8 +143,7 @@ if [ -d "$DATA/run" ]; then
   {
     echo "uid=$($BB id)"
     echo "netshd_src=$NS"
-    echo "rootcmd=$([ -x "$STORE_RT/www/cgi-bin/rootcmd" ] && echo yes || echo no)"
-    echo "rootcmd_persist=$([ -f "$DATA_WWW/cgi-bin/rootcmd" ] && echo yes || echo no)"
+    echo "rootcmd=$([ -e "$STORE_RT/www/cgi-bin/rootcmd" ] && echo yes || echo no)"
     echo "pocarm=$($BB sh "$DATA/pocarm.sh" "$BB" status 2>&1 | $BB tr '\n' ' ')"
     echo "listen=$($BB netstat -lnt 2>/dev/null | $BB grep -E ':(2326|18080) ' | $BB tr '\n' ' ')"
   } > "$DATA/run/switch.status" 2>&1

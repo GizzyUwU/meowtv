@@ -65,6 +65,8 @@ Open it once from the web UI (or install it with the API). On launch it:
   without relaunching the channel (a changed listing triggers a full reload,
   icons included; unchanged polls do not rebuild the list or move focus),
 - shows "No apps in the library yet" when there is nothing to open.
+- talks to the store daemon over loopback; the daemon only allows the
+  channel's own actions without the store token, and serves no shell CGI.
 
 ## Updating the store itself
 

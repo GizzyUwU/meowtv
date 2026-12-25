@@ -28,7 +28,7 @@ ECP=${ECP:-http://127.0.0.1:8060}
 DEVCGI_HOME=${DEVCGI_HOME:-/www}
 INCOMING=$NVRAM/incoming
 # Reported by status; bump when the store web UI / API changes.
-STORE_VERSION=${STORE_VERSION:-2026-12-25.11}
+STORE_VERSION=${STORE_VERSION:-2026-12-25.12}
 
 TMPD=/tmp/store.$$
 "$BB" mkdir -p "$TMPD"
@@ -398,26 +398,37 @@ dev_post() {
 }
 
 # -------------------------------------------------------------- auth gate ---
-# The on-TV store channel talks to this daemon over loopback, so requests from
-# 127.0.0.1 are trusted.  Everything else (the web UI on the LAN) needs either
-# the persistent token or the PIN the TV shows on each launch.
+# Loopback is NOT blanket-trusted: a sideloaded app runs on this device and
+# can call 127.0.0.1 too.  Only the actions the on-TV store channel and the
+# registry helper need are allowed from loopback without a token.  Anything
+# that can install code, write the store or read snapshots requires the
+# persistent token (switchapp.sh reads it from $AC/token).
 TOKEN=$(qs_get t 2>/dev/null || true)
 LOCAL=0
 case "${REMOTE_ADDR:-}" in
     127.0.0.1|::1) LOCAL=1 ;;
 esac
-AUTH_OK=0
-[ "$LOCAL" = 1 ] && AUTH_OK=1
-if [ "$AUTH_OK" != 1 ] && [ -n "$TOKEN" ]; then
-    [ -f "$TOKEN_FILE" ] && [ "$TOKEN" = "$("$BB" cat "$TOKEN_FILE")" ] && AUTH_OK=1
-    [ -f "$PIN_FILE" ] && [ "$TOKEN" = "$("$BB" cat "$PIN_FILE")" ] && AUTH_OK=1
-fi
-[ "$AUTH_OK" = 1 ] || fail "unauthorized"
 
 # ----------------------------------------------------------------- actions ---
 ACT=${PATH_INFO#/}
 [ -n "$ACT" ] || ACT=$(qs_get action 2>/dev/null || true)
 [ -n "$ACT" ] || ACT=status
+
+LOCAL_OK=0
+if [ "$LOCAL" = 1 ]; then
+    case "$ACT" in
+        apps|icon|pin|log|switch_status|switch_app|delete|delete_data|launch|launch_lib|launch_channel|helper_job|helper_snapshot|helper_report)
+            LOCAL_OK=1 ;;
+    esac
+fi
+AUTH_OK=$LOCAL_OK
+if [ "$AUTH_OK" != 1 ] && [ -n "$TOKEN" ]; then
+    [ -f "$TOKEN_FILE" ] && [ "$TOKEN" = "$("$BB" cat "$TOKEN_FILE")" ] && AUTH_OK=1
+    # The PIN is for the LAN web UI only: a local app must not be able to set
+    # the PIN and then use it as a loopback token.
+    [ "$LOCAL" != 1 ] && [ -f "$PIN_FILE" ] && [ "$TOKEN" = "$("$BB" cat "$PIN_FILE")" ] && AUTH_OK=1
+fi
+[ "$AUTH_OK" = 1 ] || fail "unauthorized"
 
 case "$ACT" in
 pin)
@@ -477,6 +488,11 @@ helper_snapshot)
     [ "$LOCAL" = 1 ] || fail "loopback only"
     app=$(qs_get app 2>/dev/null || true)
     safe_id "$app" || fail "bad app name"
+    # Only the snapshot for the app in the current helper job may be read;
+    # local apps cannot browse other apps' saved registry data.
+    [ -f "$AC/helper.job" ] || fail "no job"
+    japp=$("$BB" sed -n 's/.*"app":"\([^"]*\)".*/\1/p' "$AC/helper.job" 2>/dev/null | "$BB" head -1)
+    [ "$japp" = "$app" ] || fail "snapshot not available"
     f=$AC/data/$app/registry.json
     [ -f "$f" ] || fail "no snapshot for $app"
     printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n'
@@ -506,6 +522,14 @@ helper_report)
     [ "$LOCAL" = 1 ] || fail "loopback only"
     name=$(qs_get name 2>/dev/null || true)
     safe_id "$name" || fail "bad name"
+    # Only accept a report for the app in the current helper job (or its
+    # _restored/_cleared completion marker); prevents snapshot overwrites.
+    [ -f "$AC/helper.job" ] || fail "no job"
+    japp=$("$BB" sed -n 's/.*"app":"\([^"]*\)".*/\1/p' "$AC/helper.job" 2>/dev/null | "$BB" head -1)
+    case "$name" in
+        "$japp"|"${japp}_restored"|"${japp}_cleared") ;;
+        *) fail "job mismatch" ;;
+    esac
     sz=0
     case "$name" in
         *_restored|*_cleared) ;;  # completion marker, nothing to store

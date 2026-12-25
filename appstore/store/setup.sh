@@ -39,8 +39,8 @@ fi
 # /nvram survives the watchdog reboot that a dead Application triggers, so
 # capture the kernel log (includes Application[...] lines and autostart's
 # "Application exit without intent to restart") plus uptime-stamped step
-# markers.  Previous run's logs are rotated to *.prev.log (read them after
-# the next successful chain via rootcmd).
+# markers.  Previous run's logs are rotated to *.prev.log (read them on the
+# next root shell).
 RUN=$DATA/run
 "$BB" mkdir -p "$RUN" 2>/dev/null
 for f in kmsg steps install hb hang; do
@@ -162,6 +162,10 @@ fi
 # The static busybox is no longer persisted in /nvram (1.8 MB): the chain
 # always supplies /tmp/own/busybox and it is copied to the runtime below.
 "$BB" rm -f "$DATA/bin/busybox" 2>/dev/null
+# The store daemon must not expose a command shell: drop legacy rootcmd and
+# pocarm CGIs from persistent www (apps run on this device and can reach
+# 127.0.0.1:18080).
+"$BB" rm -f "$DATA/www/cgi-bin/rootcmd" "$DATA/www/cgi-bin/pocarm" 2>/dev/null
 "$BB" chmod 755 "$DATA/store.sh" "$DATA/www/cgi-bin/api" 2>/dev/null
 
 if [ ! -s "$DATA/token" ]; then
@@ -190,6 +194,7 @@ fi
 [ -f "$DATA/appwatch.sh" ] && "$BB" cp -f "$DATA/appwatch.sh" "$RT/appwatch.sh"
 [ -f "$DATA/switchapp.sh" ] && "$BB" cp -f "$DATA/switchapp.sh" "$RT/switchapp.sh"
 "$BB" cp -r "$DATA/www" "$RT/www"
+"$BB" rm -f "$RT/www/cgi-bin/rootcmd" "$RT/www/cgi-bin/pocarm" 2>/dev/null
 "$BB" chmod 755 "$RT/bin/busybox" "$RT/store.sh" "$RT/www/cgi-bin/api" "$RT/slotwatch.sh" "$RT/switchapp.sh" 2>/dev/null
 
 # Start inside the real root namespace (chroot to /proc/1/root).

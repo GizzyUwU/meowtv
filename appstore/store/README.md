@@ -73,12 +73,25 @@ and are never copied to /tmp.
     POST /cgi-bin/api/slot_launch?slot=<id>&t=...
     POST /cgi-bin/api/slot_release?slot=<id>&t=...
 
-Requests from `127.0.0.1` (the on-TV store channel) are trusted without a
-token. Everything else must pass either the persistent token or the PIN that
-the TV channel displays on each launch:
+Loopback is NOT blanket-trusted: a sideloaded app runs on this device and can
+call `127.0.0.1:18080` too. Only the actions the on-TV store channel and the
+registry helper need are allowed from loopback without a token (`apps`,
+`icon`, `pin`, `log`, `switch_status`, `switch_app`, `delete`, `delete_data`,
+`launch`, `launch_lib`, `launch_channel`, `helper_job`, `helper_snapshot`,
+`helper_report`). Everything else (`upload`, `selfupdate`, `install`,
+`install_lib`, `helper_install`, `helper_job_set`, `slot_*`, `status`,
+`uilog`, ...) requires the persistent token even from loopback; the root
+scripts (`switchapp.sh`, `install_store.sh`) read it from `/nvram/appstore/token`.
+The PIN is accepted only from non-loopback clients (the LAN web UI), so a
+local app cannot set a PIN and reuse it as a token. `helper_snapshot` and
+`helper_report` only answer for the app named in the current `helper.job`.
 
-    POST /cgi-bin/api/pin?pin=<digits>              (loopback only)
-    POST /cgi-bin/api/log?msg=<text>                (loopback only)
+The daemon serves no command shell: legacy `rootcmd`/`pocarm` CGIs are
+removed by `setup.sh` and are no longer created by `patchonly.sh`. The only
+CGI in `www/cgi-bin` is `api`.
+
+    GET  /cgi-bin/api/pin?pin=<digits>              (loopback only)
+    GET  /cgi-bin/api/log?msg=<text>                (loopback only)
 
 `apps` reports per package `title`, `size`, `active` (the package currently
 installed in the single Roku sideload slot) and `icon` (an extracted poster is

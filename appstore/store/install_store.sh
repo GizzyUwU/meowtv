@@ -19,6 +19,7 @@ BB=${STORE_BB:-/tmp/appstore/bin/busybox}
 [ -x "$BB" ] || BB=/bin/busybox
 NVRAM=${STORE_NVRAM:-/nvram}
 AC=${STORE_ROOT:-$NVRAM/appstore}
+TOK=$("$BB" cat "$AC/token" 2>/dev/null)
 DEVSTATUS=${DEVCGI_HOME:-/www}/cgi-bin/pkgs/dev.status
 LOG=$AC/run/install.log
 # Test hook: wait while /nvram/appstore/pause_install exists (used to hold
@@ -83,7 +84,7 @@ while [ "$attempt" -lt 6 ]; do
     "$BB" chmod 666 "$NVRAM/incoming/swup_check" 2>/dev/null
     step "attempt $attempt POST"
     resp=$("$BB" wget -q -O - --post-data="" \
-        "http://127.0.0.1:18080/cgi-bin/api/install?name=gizzy-store.zip&launch=0" \
+        "http://127.0.0.1:18080/cgi-bin/api/install?name=gizzy-store.zip&launch=0&t=$TOK" \
         2>/dev/null)
     log "attempt $attempt: $(printf '%s' "$resp" | "$BB" head -c 400)"
     step "attempt $attempt resp: $(printf '%s' "$resp" | "$BB" head -c 120)"

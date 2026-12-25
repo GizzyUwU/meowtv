@@ -855,3 +855,32 @@ drops); POST-script via ?cat>/tmp/s.sh + ?sh</tmp/s.sh; NEVER kill by
     while hello-world ran), switch back saved app-b as {"sections":{}} and
     restored playlet (registry file back, Playlet foreground).  delete_data
     on a non-installed app stays fast (2 s) and leaves the registry alone.
+- Store daemon lockdown (store 2026-12-25.12, 2026-12-25 ~21:53):
+  - Removed the web-exposed root shell: `/cgi-bin/rootcmd` ran
+    `busybox sh -c "$QUERY_STRING"` as root with NO auth (worked from the LAN
+    and from any local app), and `/cgi-bin/pocarm` exposed pocarm.sh.  Both
+    CGIs deleted from /nvram/appstore/www/cgi-bin and /tmp/appstore/www/cgi-bin
+    (now 404); setup.sh deletes them on every chain and patchonly.sh no longer
+    creates them.  The on-device 581836 package still embeds the old
+    patchonly.sh, but the updated setup.sh runs right after and removes the
+    CGIs before the old copy loop (which checks -f) can restore them; rebuild
+    the package later to drop the old code.  pocarm.sh stays as an internal
+    root script only (no CGI).  rc.py no longer works (it used rootcmd).
+  - API auth gate no longer trusts all loopback: allowlist for the TV channel
+    + helper only (apps, icon, pin, log, switch_status, switch_app, delete,
+    delete_data, launch, launch_lib, launch_channel, helper_job,
+    helper_snapshot, helper_report).  upload/selfupdate/install/install_lib/
+    helper_install/helper_job_set/slots/status/uilog now need the persistent
+    token even from loopback; switchapp.sh and install_store.sh pass
+    t=$(cat /nvram/appstore/token).  PIN is accepted only for non-loopback
+    clients (setting a PIN from loopback then reusing it as a token fails).
+  - helper_snapshot/helper_report are bound to the app in the active
+    helper.job (mismatch -> "snapshot not available"/"job mismatch"), so a
+    local app cannot browse or overwrite other apps' snapshots.
+  - Verified: LAN no token -> unauthorized; token -> ok; LAN PIN -> ok;
+    loopback no token: apps ok, status/install_lib/helper_install/
+    helper_job_set/upload -> unauthorized, loopback PIN -> unauthorized,
+    helper_snapshot/report without job or wrong app -> denied.  TV channel
+    switch via ECP Select worked (loopback switch_app, helper save+restore
+    with token and job binding); switch back + delete test app ok.  Device
+    left with playlet.zip foreground, library gizzy-store.zip + playlet.zip.

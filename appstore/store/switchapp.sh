@@ -13,6 +13,8 @@ RT=/tmp/appstore
 B=http://127.0.0.1:18080/cgi-bin/api
 ECP=http://127.0.0.1:8060
 ST=$AC/run/switch.status
+# Privileged API actions need the persistent store token even from loopback.
+TOK=$("$BB" cat "$AC/token" 2>/dev/null)
 
 say() {
     echo "$*" >> "$ST"
@@ -34,7 +36,7 @@ run_helper() { # mode app ; returns 1 if the helper did not finish the job
     hz=$AC/tools/reghelper.zip
     [ -f "$hz" ] || hz=$RT/tools/reghelper.zip
     [ -f "$hz" ] || return 1
-    post "$B/helper_job_set?mode=$1&app=$2"
+    post "$B/helper_job_set?mode=$1&app=$2&t=$TOK"
     # helper_install writes the installed zip's md5 to this marker;
     # install_lib removes it when an app replaces the helper, so save+restore
     # in one switch only installs once, and a store update with a newer
@@ -42,7 +44,7 @@ run_helper() { # mode app ; returns 1 if the helper did not finish the job
     hmd5=$("$BB" md5sum "$hz" 2>/dev/null | "$BB" cut -d' ' -f1)
     imd5=$("$BB" cat "$RT/run/helper.installed" 2>/dev/null | "$BB" head -1)
     if [ -z "$hmd5" ] || [ "$hmd5" != "$imd5" ]; then
-        post "$B/helper_install"
+        post "$B/helper_install?t=$TOK"
         imd5=$("$BB" cat "$RT/run/helper.installed" 2>/dev/null | "$BB" head -1)
         if [ -z "$hmd5" ] || [ "$hmd5" != "$imd5" ]; then
             "$BB" rm -f "$AC/helper.job"
@@ -99,7 +101,7 @@ cur=$("$BB" cat "$AC/devlib.name" 2>/dev/null)
 say "start_${cur}_to_${target}"
 
 if [ "$cur" = "$target" ]; then
-    post "$B/launch_lib"
+    post "$B/launch_lib?t=$TOK"
     say launched
     exit 0
 fi
@@ -127,10 +129,10 @@ if [ -f "$AC/data/$target/registry.json" ] || [ ! -f "$CLEAN" ]; then
         say restored
     else
         say restore_failed
-        [ -n "$cur" ] && post "$B/install_lib?name=$cur&launch=0&track=0"
+        [ -n "$cur" ] && post "$B/install_lib?name=$cur&launch=0&track=0&t=$TOK"
         exit 1
     fi
 fi
 
-post "$B/install_lib?name=$target&launch=1"
+post "$B/install_lib?name=$target&launch=1&t=$TOK"
 say done
