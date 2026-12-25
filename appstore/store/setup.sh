@@ -83,6 +83,17 @@ prune_store() {
         esac
         [ -f "$DATA/library/$n" ] || "$BB" rm -rf "$d" 2>/dev/null
     done
+    # Old appwatch tarballs (unused; registry snapshots are registry.json).
+    "$BB" rm -f "$DATA"/data/*/snap-*.tar 2>/dev/null
+    # Old/rotated logs; trim oversized current logs to 64 KB.
+    "$BB" rm -f "$RUN"/*.prev.log "$RUN/kmsg.log.1" "$RUN/switch.status" 2>/dev/null
+    for f in "$RUN"/*.log; do
+        [ -f "$f" ] || continue
+        sz=$("$BB" wc -c < "$f" 2>/dev/null)
+        if [ "${sz:-0}" -gt 65536 ]; then
+            "$BB" tail -c 65536 "$f" > "$f.tmp" 2>/dev/null && "$BB" mv -f "$f.tmp" "$f"
+        fi
+    done
     for f in "$DATA"/backup/*.orig.zip "$DATA"/backup/*.unloaded.orig "$DATA"/backup/*.zip; do
         [ -e "$f" ] || continue
         s=${f##*/}; s=${s%.orig.zip}; s=${s%.unloaded.orig}; s=${s%.zip}
@@ -93,7 +104,6 @@ prune_store() {
         s=${f##*/}; s=${s%.dir}
         [ -f "$DATA/slots/$s.name" ] || "$BB" rm -f "$f" 2>/dev/null
     done
-    "$BB" rm -f "$RUN/kmsg.log.1" "$RUN/switch.status" 2>/dev/null
 }
 nvram_free_kb() {
     # statfs directly on the directory: df relies on the current mount table,
@@ -175,9 +185,12 @@ if [ ! -s "$DATA/token" ]; then
     [ -s "$DATA/token" ] || echo "$("$BB" date +%s)-$$" > "$DATA/token"
     "$BB" chmod 600 "$DATA/token"
 fi
-if [ ! -f "$DATA/store.conf" ]; then
-    printf 'PORT=18080\nMAX_UPLOAD=67108864\nBLOCK_UPDATES=1\n' > "$DATA/store.conf"
-fi
+# Ensure the store config exists and has its default keys without clobbering
+# any settings the user added.
+"$BB" touch "$DATA/store.conf" 2>/dev/null
+"$BB" grep -q '^PORT=' "$DATA/store.conf" 2>/dev/null || echo 'PORT=18080' >> "$DATA/store.conf"
+"$BB" grep -q '^MAX_UPLOAD=' "$DATA/store.conf" 2>/dev/null || echo 'MAX_UPLOAD=67108864' >> "$DATA/store.conf"
+"$BB" grep -q '^BLOCK_UPDATES=' "$DATA/store.conf" 2>/dev/null || echo 'BLOCK_UPDATES=1' >> "$DATA/store.conf"
 
 # Stop a daemon from an earlier root cycle, then materialize a clean runtime
 # on the real root's exec /tmp.
@@ -217,6 +230,18 @@ if [ -f "$RT/appwatch.sh" ]; then
     "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
         /tmp/appstore/bin/busybox sh /tmp/appstore/appwatch.sh \
         >/dev/null 2>&1 < /dev/null &
+fi
+
+# The store bundle ships the TV store channel as tools/gizzy-store.zip (built
+# by appstore/deploy.sh) so a fresh device gets it in the library.
+if [ -f "$DATA/tools/gizzy-store.zip" ]; then
+    if ! "$BB" cmp -s "$DATA/tools/gizzy-store.zip" "$DATA/library/gizzy-store.zip"; then
+        "$BB" cp -f "$DATA/tools/gizzy-store.zip" "$DATA/library/gizzy-store.zip" 2>/dev/null
+        "$BB" rm -f "$DATA/icons/gizzy-store.zip" "$DATA/icons/gizzy-store.zip.ct" 2>/dev/null
+        echo "== store channel package updated from bundle"
+    fi
+    # The library copy is what install_store.sh uses; drop the bundle copy.
+    "$BB" rm -f "$DATA/tools/gizzy-store.zip" 2>/dev/null
 fi
 
 # The dev channel is pruned at boot, so reinstall the TV store channel after

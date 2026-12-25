@@ -884,3 +884,48 @@ drops); POST-script via ?cat>/tmp/s.sh + ?sh</tmp/s.sh; NEVER kill by
     switch via ECP Select worked (loopback switch_app, helper save+restore
     with token and job binding); switch back + delete test app ok.  Device
     left with playlet.zip foreground, library gizzy-store.zip + playlet.zip.
+- Cleanup audit + prune (store 2026-12-25.13, 2026-12-25 ~21:57):
+  - Device: appwatch.sh stopped creating data/<app>/snap-*.tar (unused
+    read-only copies of /nvram/reg + plugin_persist, 2 x 326 KB per app); it
+    keeps only the transition log.  New token-protected `prune` API action
+    deletes data/*/snap-*.tar + kmsg.log.1 + switch.status; setup.sh prune_store
+    also drops snap-*.tar each chain.  Ran prune with the token: freed 655 KB
+    (/nvram free 30,769,152 -> 31,424,512 bytes).  Library = gizzy-store.zip +
+    playlet.zip, no slots; no root shell to inspect further.
+  - Workspace: removed 175 MB of duplicate/scratch from .amp/in (rt.img +
+    rt-root duplicate ~/backups/poc-20261224-rootfs; Application.bin /
+    APIBroker.bin / mongoose.bin duplicates of rt-root binaries; 581836.zip
+    duplicate of tracked sqbuild/581836-stock.zip; p58*.b64 transfers;
+    sqbuild-scratch; runs; kstack b64 duplicates; __pycache__).  .amp 179 MB
+    -> 3.8 MB.  Kept dev1-flash, kstack binaries, backup-repair, artifacts,
+    RE tools and current sqbuild outputs.
+- Logs prune + ./setup.sh end-to-end wiring (store 2026-12-25.15):
+  - `prune` API and setup.sh prune_store now delete `run/*.prev.log`,
+    `kmsg.log.1`, `switch.status` and trim any `run/*.log` (and
+    /tmp/appstore/run/ui.log) over 64 KB to the last 64 KB.  Ran prune on
+    device: /nvram free 31,547,392 bytes (~30.1 MiB).
+  - appstore/deploy.sh (called by PC ./setup.sh when setup.installAppstore is
+    true) now rebuilds store/tools/reghelper.zip and builds the selector
+    channel into the bundle as tools/gizzy-store.zip (deterministic dir
+    timestamps; BUNDLE_ONLY=1 builds without running the chain).  Device
+    setup.sh syncs tools/gizzy-store.zip into library/gizzy-store.zip and
+    removes the bundle copy; selfupdate store-bundle path does the same.
+    install_store.sh then installs the channel into the dev slot, so a fresh
+    device gets daemon + helper + TV channel from one ./setup.sh.
+  - setup.sh fills missing store.conf keys (PORT/MAX_UPLOAD/BLOCK_UPDATES)
+    without overwriting existing values; config.jsonc already has
+    installAppstore=true, device.ip=<device-ip>, launchApp=581836.
+  - Verified: BUNDLE_ONLY deploy bundle contains tools/gizzy-store.zip
+    (selector build 35) + tools/reghelper.zip + updated setup.sh/api;
+    selfupdate to 2026-12-25.15 synced library and removed the tools copy;
+    prune ok; library still gizzy-store.zip + playlet.zip, Playlet foreground.
+- Autostart app configurable, off by default (2026-12-25 ~22:05):
+  - `device.launchApp` in config.jsonc is now `""` (disabled) by default;
+    set it to an app id (e.g. `"581836"`, the BBC Sounds root-exploit
+    wrapper) to auto-launch that app over ECP after reboot.
+  - Removed the hardcoded 581836 fallbacks: appstore/restore.sh uses the
+    config value only and, when empty, prints "open the target app on the TV
+    now" and waits longer for the dev bridge; setup.sh says the same;
+    webview/tools/console-watch.sh requires an app id argument.
+    root_patch.py already treated an empty launchApp as off (no console watch
+    / relaunch).  README and webview/README updated.

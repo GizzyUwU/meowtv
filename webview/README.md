@@ -58,7 +58,7 @@ The console toggles write it back via `POST /__config`; it is also cached in
 | `setup.installAppstore` | `false` | workspace `setup.sh` also runs `appstore/deploy.sh` |
 | `device.ecpMode` | `""` | after root: set ECP mode (`limited`, `permissive`, `default`); empty leaves it. Takes effect after Application restarts |
 | `device.developerMode` | `""` | after root: `on` rekeys the developer id (`genkey` on :8080); `off` is not supported |
-| `device.launchApp` | `"581836"` | app id `setup.sh` launches over ECP; `""` disables |
+| `device.launchApp` | `""` | app id `setup.sh`/`restore.sh` auto-launch over ECP after reboot; `""` disables (open the app manually), e.g. `"581836"` for the BBC Sounds exploit wrapper |
 | `device.goHome` | `true` | send ECP Home when the root session ends (set `false` if the shell dies on your device) |
 | `device.showConsole` | `false` | after root, relaunch the wrapper once so the console shows the log again |
 | `device.consoleWatch` | `true` | device-side watchdog: relaunch the console and keep re-opening it for the boot |

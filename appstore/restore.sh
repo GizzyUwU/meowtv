@@ -15,7 +15,7 @@ DEVNET="python3 $WEBVIEW_DIR/tools/devnet.py"
 DEV=${DEVICE_IP:-${2:-}}
 [ -n "$DEV" ] || DEV=$($DEVNET device 2>/dev/null || true)
 [ -n "$DEV" ] || { echo "no device IP (pass it, set DEVICE_IP, or set device.ip in config.jsonc)"; exit 1; }
-APP=$($DEVNET cfg device.launchApp 581836 2>/dev/null)
+APP=$($DEVNET cfg device.launchApp 2>/dev/null || true)
 PKG=${1:-}
 if [ -n "$PKG" ]; then
   [ -f "$PKG" ] || PKG="$AP/$PKG"
@@ -28,17 +28,23 @@ for i in $(seq 1 30); do
   sleep 2
 done
 
-echo "== launching channel $APP"
-for n in 1 2 3 4 5; do
-  curl -s -m5 -X POST -o /dev/null http://$DEV:8060/launch/$APP
-  sleep 4
-  [ "$(curl -s -m5 http://$DEV:8060/query/active-app | grep -c $APP)" = 1 ] && break
-done
+if [ -n "$APP" ]; then
+  echo "== launching channel $APP"
+  for n in 1 2 3 4 5; do
+    curl -s -m5 -X POST -o /dev/null http://$DEV:8060/launch/$APP
+    sleep 4
+    [ "$(curl -s -m5 http://$DEV:8060/query/active-app | grep -c $APP)" = 1 ] && break
+  done
+else
+  echo "== device.launchApp is empty: open the target app on the TV now"
+fi
 
 cd "$WEBVIEW_DIR" || exit 1
 echo "== waiting for dev bridge"
+tries=10
+[ -n "$APP" ] || tries=30
 ok=0
-for i in $(seq 1 10); do
+for i in $(seq 1 $tries); do
   out=$(timeout 8 node tools/jsrun.mjs '(function(){return "ping"})()' 3000 2>/dev/null || true)
   if echo "$out" | grep -q '"value":"ping"'; then ok=1; break; fi
   sleep 3

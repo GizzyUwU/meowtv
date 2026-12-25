@@ -42,8 +42,12 @@ The static busybox is no longer persisted in /nvram (saves 1.8 MB): the root
 chain always supplies `/tmp/own/busybox`, which `setup.sh` copies into the
 runtime `/tmp/appstore/bin/busybox`.  `setup.sh` also prunes orphaned store
 artifacts on every run (icons/data snapshots for packages no longer in the
-library, donor backups for slots no longer assigned) and, when /nvram is
-below 16 MB free, drops caches/logs before continuing.
+library, old `data/*/snap-*.tar` appwatch tarballs, `*.prev.log`/rotated logs,
+oversized logs trimmed to 64 KB, donor backups for slots no longer assigned)
+and, when /nvram is below 16 MB free, drops caches/logs before continuing.
+`setup.sh` also fills in missing `store.conf` defaults (`PORT`, `MAX_UPLOAD`,
+`BLOCK_UPDATES`) without clobbering existing settings, and syncs the bundled
+`tools/gizzy-store.zip` into `library/` on a fresh device.
 
 Downloaded packages, `token` and `store.conf` always live in `/nvram/appstore`
 and are never copied to /tmp.
@@ -68,6 +72,7 @@ and are never copied to /tmp.
     GET  /cgi-bin/api/switch_status?t=...           (switchapp.sh progress)
     GET  /cgi-bin/api/launch_channel?id=<appid>&t=...  (ECP launch any channel id)
     GET  /cgi-bin/api/uilog?t=...                   (TV channel debug log)
+    GET  /cgi-bin/api/prune?t=...                   (drops appwatch tarballs, old logs; trims logs > 64 KB)
     GET  /cgi-bin/api/slots?t=...                   (configured donor slots)
     POST /cgi-bin/api/slot_install?name=<pkg>&slot=<id>&t=...  (&launch=0)
     POST /cgi-bin/api/slot_launch?slot=<id>&t=...
@@ -205,9 +210,9 @@ user removes apps from the library. `switchapp.sh` installs it straight into
 - `clear` wipes every section of the devlib registry (the slot is managed as
   single-app), so it works even when no per-app snapshot exists.
 - Snapshots are JSON in `/nvram/appstore/data/<pkg>/registry.json`.
-- `appwatch.sh` follows the foreground app over ECP and tars `/nvram/reg` +
-  `plugin_persist` into the same data dir when a devlib app closes (read-only
-  backup).
+- `appwatch.sh` follows the foreground app over ECP and logs transitions to
+  `appwatch.log` (diagnostics only; it no longer creates `snap-*.tar`
+  tarballs, which duplicated `/nvram/reg` + `plugin_persist` per app).
 - Verified on device: count=4 saved, app relaunched to 6, helper restored the
   snapshot, next launch read 5.
 

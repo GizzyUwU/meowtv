@@ -35,8 +35,10 @@
     // developerMode: "" (leave) | "on" (rekey via genkey on :8080) |
     //                "off" (not supported, use device settings).
     "developerMode": "",
-    // App id setup.sh launches over ECP (the BBC Sounds wrapper); "" = don't.
-    "launchApp": "581836",
+    // App id setup.sh/restore.sh auto-launch over ECP after reboot; "" = off
+    // (open the app on the TV yourself).  Set it to an app id to auto-launch
+    // it, e.g. "581836" (the BBC Sounds root-exploit wrapper).
+    "launchApp": "",
     // Send ECP Home once the exploit session is done (the root shell survives).
     "goHome": true,
     // Device-side watchdog: relaunch the console after root and keep re-opening

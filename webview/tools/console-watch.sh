@@ -1,12 +1,14 @@
 #!/tmp/own/busybox sh
 # console-watch.sh - keep the console page in the foreground for this boot.
-#   console-watch.sh <pc-ip> [app-id]
-# Started detached after root. It relaunches the wrapper over ECP loopback and,
-# if the app drops to the home screen, reopens it - but only while the hijacked
-# name still resolves to the PC (so a dead DNS cannot silently open BBC Sounds).
+#   console-watch.sh <pc-ip> <app-id>
+# Started detached after root (only when device.launchApp is set). It
+# relaunches the wrapper over ECP loopback and, if the app drops to the home
+# screen, reopens it - but only while the hijacked name still resolves to the
+# PC (so a dead DNS cannot silently open the app).
 BB=/tmp/own/busybox
 PC_IP=$1
-APP=${2:-581836}
+APP=${2:-}
+[ -n "$APP" ] || { echo "usage: console-watch.sh <pc-ip> <app-id>" >&2; exit 1; }
 HOST=www.live.bbctvapps.co.uk
 ECP=http://127.0.0.1:8060
 HOME_ID=562859

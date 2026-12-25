@@ -481,6 +481,8 @@ start() {
   if [ -n "$LAUNCH_APP" ]; then
     launch_app "$LAUNCH_APP" ||
       say "Could not keep app $LAUNCH_APP open - open it manually"
+  else
+    say "device.launchApp is empty - open the target app on the TV manually"
   fi
   if [ "$VERBOSE" = 1 ]; then
     say "  device config: ecpMode=${ECP_MODE:--} developerMode=${DEVMODE:--} launchApp=${LAUNCH_APP:--} (applied after root)"

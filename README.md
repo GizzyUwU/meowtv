@@ -37,8 +37,10 @@ the hijacked answer); it's also used for the appstore deploy.
 - `device.ecpMode` / `device.developerMode` - optional, applied from the root
   shell without the remote: ECP mode (`limited`/`permissive`/`default`) and
   developer rekey (`on`). Independent of the appstore
-- `device.launchApp` - app id `setup.sh` launches over ECP (default the BBC
-  Sounds wrapper `581836`); it warns and continues if ECP refuses
+- `device.launchApp` - app id `setup.sh`/`restore.sh` auto-launch over ECP
+  after reboot; `""` (the default) disables auto-launch and you open the app
+  on the TV yourself. Set it to an app id to auto-launch it, e.g. `581836`
+  (the BBC Sounds root-exploit wrapper); it warns and continues if ECP refuses
 - `listeners.drop` / `listeners.root` - ports the exploit needs (always started)
 - `verboseLogs`, `timestamps`, `logLimit`, `autoRun`, `pcIp`, ...
 

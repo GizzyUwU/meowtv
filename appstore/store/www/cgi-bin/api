@@ -28,7 +28,7 @@ ECP=${ECP:-http://127.0.0.1:8060}
 DEVCGI_HOME=${DEVCGI_HOME:-/www}
 INCOMING=$NVRAM/incoming
 # Reported by status; bump when the store web UI / API changes.
-STORE_VERSION=${STORE_VERSION:-2026-12-25.12}
+STORE_VERSION=${STORE_VERSION:-2026-12-25.15}
 
 TMPD=/tmp/store.$$
 "$BB" mkdir -p "$TMPD"
@@ -553,6 +553,20 @@ status)
     avail=$(free_bytes "$NVRAM")
     ok "\"free\":${avail:-0},\"min_free\":$MIN_FREE,\"active\":$(json_str "$(active_app)"),\"active_title\":$(json_str "$(active_title)"),\"active_package\":$(json_str "$(active_pkg 2>/dev/null || true)"),\"port\":$PORT,\"packages\":$npk,\"pin_set\":$pin_set,\"store_version\":\"$STORE_VERSION\""
     ;;
+prune)
+    # Maintenance (token required, not loopback-allowlisted): drop unused
+    # appwatch tarballs, old/rotated logs and trim oversized logs to 64 KB.
+    "$BB" rm -f "$AC"/data/*/snap-*.tar 2>/dev/null
+    "$BB" rm -f "$AC/run"/*.prev.log "$AC/run/kmsg.log.1" "$AC/run/switch.status" 2>/dev/null
+    for f in "$AC/run"/*.log "$RT/run/ui.log"; do
+        [ -f "$f" ] || continue
+        sz=$("$BB" wc -c < "$f" 2>/dev/null)
+        if [ "${sz:-0}" -gt 65536 ]; then
+            "$BB" tail -c 65536 "$f" > "$f.tmp" 2>/dev/null && "$BB" mv -f "$f.tmp" "$f"
+        fi
+    done
+    ok "\"pruned\":true"
+    ;;
 icon)
     name=$(qs_get name 2>/dev/null || true)
     safe_name "$name" || fail "bad package name"
@@ -649,6 +663,15 @@ selfupdate)
         done
         "$BB" chmod 755 "$RT/store.sh" "$RT/bin/busybox" "$AC/store.sh" "$AC/bin/busybox" 2>/dev/null
         "$BB" chmod 755 "$AC/www/cgi-bin/api" "$RT/www/cgi-bin/api" 2>/dev/null
+        # The bundle ships the TV store channel (tools/gizzy-store.zip): sync
+        # it into the library and drop the bundle copy.
+        if [ -f "$AC/tools/gizzy-store.zip" ]; then
+            if ! "$BB" cmp -s "$AC/tools/gizzy-store.zip" "$LIB/gizzy-store.zip"; then
+                "$BB" cp -f "$AC/tools/gizzy-store.zip" "$LIB/gizzy-store.zip"
+                "$BB" rm -f "$ICOND/gizzy-store.zip" "$ICOND/gizzy-store.zip.ct"
+            fi
+            "$BB" rm -f "$AC/tools/gizzy-store.zip" "$RT/tools/gizzy-store.zip"
+        fi
         # Report the version of the uploaded bundle (this running script is
         # still the old one until the daemon restarts).
         newver=$("$BB" sed -n 's/^STORE_VERSION=\${STORE_VERSION:-\(.*\)}$/\1/p' "$d/www/cgi-bin/api" | "$BB" head -1)
