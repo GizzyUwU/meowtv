@@ -13,6 +13,8 @@ sub init()
     m.entries = []
     m.index = 0
     m.confirm = ""
+    m.confirmTitle = ""
+    m.confirmMode = ""
 
     m.top.observeField("pin", "onPin")
     m.top.observeField("entriesJson", "onEntries")
@@ -52,7 +54,7 @@ sub onEntries()
     if d <> invalid and d.DoesExist("ip") then m.ip = d.ip
     m.title.text = "Gizzy Store    " + mb(m.free) + " free"
     if m.ip <> "" then
-        m.hint.text = "Up/Down select   OK open   Info data      Add apps: http://" + m.ip + ":18080"
+        m.hint.text = "Up/Down select   OK open   Info delete/data      Add apps: http://" + m.ip + ":18080"
     end if
 
     content = CreateObject("roSGNode", "ContentNode")
@@ -96,6 +98,12 @@ end sub
 
 sub onFocused()
     m.index = m.list.itemFocused
+    if m.confirm <> "" then
+        m.confirm = ""
+        m.confirmTitle = ""
+        m.confirmMode = ""
+        m.msg.text = ""
+    end if
     showIcon(m.index)
 end sub
 
@@ -103,6 +111,20 @@ sub onSelected()
     i = m.list.itemSelected
     if i < 0 or i >= m.entries.count() then return
     e = m.entries[i]
+
+    ' Select/OK on the focused LabelList arrives here (itemSelected), not in
+    ' onKeyEvent: while a delete is pending, OK confirms it.
+    if m.confirm <> "" then
+        if m.confirmMode = "data" then
+            m.top.req = { op: "delete_data", name: m.confirm, title: m.confirmTitle }
+            m.msg.text = "Deleting saved data for " + m.confirmTitle + "..."
+        else
+            m.top.req = { op: "delete_app", name: m.confirm, title: m.confirmTitle }
+            m.msg.text = "Deleting " + m.confirmTitle + " from the store..."
+        end if
+        m.confirm = ""
+        return
+    end if
 
     if e.kind = "channel" then
         m.msg.text = "Opening " + e.title + "..."
@@ -134,14 +156,30 @@ end sub
 function onKeyEvent(key as String, press as Boolean) as Boolean
     if not press then return false
     if m.confirm <> "" then
-        if key = "OK" then
-            m.top.req = { op: "delete_data", name: m.confirm }
-            m.msg.text = "Deleting saved data for " + m.confirm + "..."
+        if key = "back" then
             m.confirm = ""
-            return true
-        else if key = "back" then
-            m.confirm = ""
+            m.confirmTitle = ""
+            m.confirmMode = ""
             m.msg.text = ""
+            return true
+        else if key = "left" or key = "right" then
+            if m.confirmMode = "data" then
+                m.confirmMode = "app"
+                m.msg.text = "OK: delete " + m.confirmTitle + " from the store (uninstalls it).  Right: delete saved data only.  Back: cancel."
+            else
+                m.confirmMode = "data"
+                m.msg.text = "OK: delete saved data for " + m.confirmTitle + ".  Left: delete app.  Back: cancel."
+            end if
+            return true
+        else if key = "OK" then
+            if m.confirmMode = "data" then
+                m.top.req = { op: "delete_data", name: m.confirm, title: m.confirmTitle }
+                m.msg.text = "Deleting saved data for " + m.confirmTitle + "..."
+            else
+                m.top.req = { op: "delete_app", name: m.confirm, title: m.confirmTitle }
+                m.msg.text = "Deleting " + m.confirmTitle + " from the store..."
+            end if
+            m.confirm = ""
             return true
         end if
     end if
@@ -151,7 +189,9 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
             e = m.entries[i]
             if e.kind = "app" then
                 m.confirm = e.name
-                m.msg.text = "OK: delete saved data for " + e.title + ".  Back: cancel."
+                m.confirmTitle = e.title
+                m.confirmMode = "app"
+                m.msg.text = "OK: delete " + e.title + " from the store (uninstalls it).  Right: delete saved data only.  Back: cancel."
                 return true
             end if
         end if

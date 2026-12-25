@@ -680,3 +680,178 @@ drops); POST-script via ?cat>/tmp/s.sh + ?sh</tmp/s.sh; NEVER kill by
   launch into the shutdown; chain_test now waits for the device to go down.
 - Repo changes (exploit ELFs, launcher, patchonly, build_pkg, chain_test)
   remain uncommitted.
+
+## Gizzy Store: delete installed apps + self-update (2026-12-25 ~20:45)
+
+- appstore/store/www/cgi-bin/api:
+  - dev_post helper factors the plugin_install Digest POST (nc/curl) used by
+    install/install_lib/DeleteLib/Install.
+  - delete removes the library package + icon + saved snapshot; if it is the
+    devlib app (devlib.name) it closes it (ECP Home if foreground) and
+    uninstalls the slot via plugin_install mysubmit=DeleteLib, then clears
+    devlib.name; refuses the active dev-slot package; releases donor slots.
+  - new selfupdate (raw zip POST): store bundle (store.sh + www/cgi-bin/api +
+    www/index.html, i.e. appstore/deploy.sh's store.zip) is unpacked and
+    copied atomically over /nvram/appstore and /tmp/appstore (persistent
+    dirs untouched), then the daemon restarts after the response; store
+    channel zip (manifest title=Gizzy Store) replaces library/gizzy-store.zip
+    and installs it into dev via plugin_install Install.
+  - status reports store_version (STORE_VERSION=2026-12-25.1).
+  - upload rejects store bundles ("upload it under Update store").
+- web UI: "Update store" section (store.zip or gizzy-store.zip), STORE badge
+  for the active package (Delete hidden), "installed" badge for the devlib
+  app, Delete confirm mentions uninstall; fixed pollTimer TDZ so the status
+  line updates when unlocking via ?t=/localStorage.
+- selector (TV store channel, build 30): Info/options opens "OK: delete X
+  from the store (uninstalls it)" confirm; Select/OK is consumed by the
+  focused LabelList and arrives as itemSelected, so the confirm is handled
+  in onSelected (Back cancels); list refreshes after delete; hint says Info
+  delete.
+- Verified on device: delete demo.zip (installed in devlib) -> uninstalled
+  true, launch/devlib 404, devlib.name gone, active store untouched; delete
+  non-installed test-app -> uninstalled false; delete gizzy-store refused;
+  selfupdate store bundle (bumped version 2026-12-25.2) -> status reports .2
+  after restart, /nvram + /tmp api md5 match, restored .1; selfupdate
+  gizzy-store.zip -> dev_status Install Success., build 1.0.30 active,
+  library md5 matches; TV Info+Select deleted hello-world.zip (re-uploaded
+  from backup); store bundle via upload and non-store zip via selfupdate
+  rejected. Device has the final store files + gizzy-store.zip (build 30) +
+  hello-world.zip restored; library 4 packages.
+
+## Keep the exploit's /nvram footprint small (2026-12-25 ~20:58)
+
+- Found: /nvram was 80% full (stock channel packages in /nvram/plugins = 84 MB);
+  our own footprint was /nvram/appstore 5.6 MB plus an unbounded kmsg.log
+  (283 KB after 15 min: the kmsg logger kept running after the chain) and
+  orphaned appstore data/backups/icons (1.4 MB data, 1.2 MB donor backups).
+- appstore/store/kmsglog.sh (new): bounded kernel-log capture; rotates
+  kmsg.log -> kmsg.log.1 at KMSG_MAX (512 KB) and stops after KMSG_SECS
+  (300 s) via a sleep watchdog even when no messages arrive.  setup.sh runs
+  it instead of `cat /dev/kmsg > kmsg.log` when present.
+- appstore/store/setup.sh:
+  - prune_store runs on every chain: removes icons/data for packages no
+    longer in the library, donor backups (orig.zip/.unloaded.orig/.zip) and
+    slots/*.dir for unassigned slots, kmsg.log.1, switch.status.
+  - space probe uses statfs (`stat -f -c '%f %S' "$NVRAM"`), not df (the
+    sandbox mount table lacks the real /nvram); logs `space: NKB free`.  If
+    below 20 MB, drops snapshots/icons/logs and re-checks.
+  - the static busybox is no longer persisted in /nvram/appstore/bin (saves
+    1.8 MB): the chain's /tmp/own/busybox is copied straight to
+    /tmp/appstore/bin/busybox (with a copy-out guard if the fallback inside
+    /tmp/appstore is the only one).
+  - slotwatch/appwatch pidfiles moved to /nvram/appstore/run (the runtime
+    dir is wiped every cycle, which used to leave duplicate watchers);
+    kill_pidfile checks /proc/<pid>/cmdline before killing, so stale pidfiles
+    from before a reboot cannot kill unrelated processes (kmsg, hbmon too).
+- appstore/store/appwatch.sh: appwatch.log capped at 64 KB (tail 100 lines);
+  keeps last 2 snapshots per app (was 3); skips snapshotting packages no
+  longer in the library.
+- Verified on device after reboot + chain: steps.log `space: 30352KB free`,
+  appstore 5.6 MB -> 827 KB (bin 5K, data empty, backup 80K, icons empty,
+  run 262K), /nvram free 24.7 MB -> 30.3 MB (API 29.5 MB), store reinstalled
+  attempt 1 "Install Success.", one kmsglog (+300s watchdog), one hbmon, one
+  slotwatch, one appwatch.  kmsglog standalone test with MAX=20000 SECS=5
+  rotated at 20 KB and exited.
+- Old experiment leftovers removed at the user's request (2026-12-25 ~21:00):
+  /nvram/plugins/999001.zip + 999001.unloaded (1.1 MB), /nvram/poc-backup
+  (2.2 MB stock backups), /nvram/appstore/backup/db (80 KB), /nvram/appstore/tools
+  (old dbswap files), dbswap.log/feed.log, /nvram/chk.sh, chk.out, st.sh,
+  empty /nvram/testx.  /nvram free went 30.2 MB -> 33.9 MB; /nvram/appstore
+  is 618 KB.  The 999001 PluginOrder / force-keep-list strings in
+  system.conf.db were left alone (tiny, and editing the db risks the boot).
+- TV store channel delete fixes (2026-12-25 ~21:08), selector build 34 +
+  store 2026-12-25.4 deployed via selfupdate:
+  - Info delete menu: OK deletes the app (`delete`), Left/Right toggles to
+    delete saved data only (`delete_data`), Back cancels.  Verified on device:
+    Info->Right->Select logged op_delete_data, dd_done_1; Info->Select logged
+    op_delete_app, del_result_set, del_done and removed the package.
+  - Root cause of the stuck "Deleting ... from the store...": the channel's
+    `roUrlTransfer.PostFromString` calls did not return against the store's
+    busybox httpd, blocking the main thread.  Every TV API call is GET now;
+    `launch_channel?id=<id>` was added server-side because ECP /launch needs
+    POST.  The channel only sets a failure message when the JSON says so.
+  - `delete_data` returned invalid JSON (`"started":"delete "pkg""`); fixed to
+    `{"ok":true,"started":"delete pkg"}` so ParseJson succeeds.
+  - `dlog("dd_done_" + stri(okdata))` threw BrightScript Type Mismatch
+    (`stri()` rejects Boolean) and killed the main thread right after a
+    successful delete-data; replaced with dd_done_1 / dd_done_0 branches.
+  - Verified: both flows complete, list refreshes, Back exits to Home, Roku
+    console (port 8085) shows no runtime errors.
+- Live library refresh in the TV channel (selector build 35, 2026-12-25
+  ~21:23): Main's 300 ms loop polls `/cgi-bin/api/apps` every ~3 s via
+  `pollApps()` and compares `appsSig()` (name/size/icon/active/slot/title;
+  ignores free space).  Only a changed listing calls `loadEntries()` (icons
+  re-warmed) and sets `entriesJson`; unchanged polls leave the list and focus
+  alone.  Verified polling requests arriving every ~3 s (temporary device-side
+  logging, removed afterwards) and the user confirmed apps uploaded/deleted
+  from the web UI appear/disappear live without relaunching the channel.
+  Device library after cleanup: gizzy-store.zip + playlet.zip; test uploads
+  (live-test.zip, live-test2.zip) deleted.
+- Delete-saved-data now actually clears a logged-in devlib app (store
+  2026-12-25.5, reghelper build 4, 2026-12-25 ~21:31):
+  - Root cause: reghelper.zip had been removed from the library, so
+    switchapp.sh's run_helper returned early and the live devlib registry was
+    never cleared; reghelper clear also only deleted keys listed in a saved
+    snapshot (none existed).
+  - reghelper is now bundled at store/tools/reghelper.zip (built by
+    appstore/reghelper.sh) and installed into devlib via loopback
+    `helper_install`, not the library. `clear` wipes every section of the
+    devlib registry; restore/clear markers use GET (save still POSTs the dump).
+  - delete_data only runs the helper when devlib.name matches the app; after
+    the helper closes the store channel, switchapp.sh relaunches it if it was
+    foreground (`was_dev`).
+  - Verified on device with Playlet: Info->Right->Select logged
+    switch_delete_playlet.zip then switch_deleted; /nvram/reg/<devlib hash>
+    files were removed; devlib.name cleared; store came back automatically.
+    Relaunching Playlet recreated a fresh registry (logged out). Switch
+    away/back verified save (registry.json 1886 B) and restore; non-installed
+    delete_data stays fast and leaves the live registry alone.
+- Tried both faster-delete and per-app-id ideas (2026-12-25 ~21:42), store
+  2026-12-25.8:
+  - Direct root file wipe of /nvram/reg/<devlib hash>.* does NOT work: the
+    registry service keeps the devlib registry in memory and rewrote the old
+    Playlet session (timestamp 1798234143) when the app relaunched.  The
+    roRegistry helper is required to clear it.
+  - Kept the safe speedups: reghelper wait(2000)->wait(300), wait_job polls
+    with busybox usleep (fractional `sleep 0.2` returns immediately on this
+    busybox!), /tmp/appstore/run/helper.installed marker skips reinstalling
+    the helper when devlib already holds it (switchapp.sh now defines RT;
+    without it the marker check looked at /run and run_helper returned early
+    without launching the helper), post-helper wait 3s -> 0.5s.  Measured
+    delete-data: store closes ~0.9s, deleted at ~6.8s, store back at ~7.4s
+    (was ~11s); registry cleared, store auto-relaunched.
+  - Donor-slot per-app ids tested with donor 12564 (Webcam One, no zip) +
+    hello-world as donor-test.zip: slot_install copied the zip and launched
+    12564, but Roku rejected the dev package for that production channel id
+    and re-downloaded/launched the official Webcam One (12564.zip 1130496 B
+    PakV 3.0).  Released the slot, deleted the re-downloaded zip and SLOTS,
+    removed donor-test.zip; Webcam One back to unloaded, TV on Gizzy Store.
+    Dev zips lack PakV/TLV checksum metadata, so donor slots need either a
+    production-format package with matching unloaded.txt checksum+MAC or a
+    PluginMounter patch; synthetic id 999001 was never launchable/listed.
+    Per-app data stays snapshot-based in the single devlib slot.
+- Registry isolation between devlib apps (store 2026-12-25.11, reghelper
+  build 5, 2026-12-25 ~21:50):
+  - Holes fixed: a target app with no snapshot inherited the previous app's
+    live devlib registry; reghelper restore only touched sections present in
+    the snapshot, leaving other sections readable.  Now restore wipes every
+    section first then writes the snapshot (if any), and switch_app always
+    restores the target before install_lib+launch (except cur == target).
+  - registry.clean marker (/nvram/appstore/run/registry.clean): set after a
+    successful clear or snapshot-less restore, removed by save/restore-with-
+    snapshot/install_lib.  Skips the wipe only when the registry is known
+    empty and the target has no snapshot (fast open after delete-data).
+  - run_helper returns 1 if the helper never reports; switch_app aborts with
+    save_failed/restore_failed instead of launching the target with stale
+    data, and puts cur back into devlib on restore failure.
+  - helper.installed marker now stores the helper zip's md5 (was an empty
+    touch): a store update with a newer reghelper reinstalls it (old build 4
+    restore returned without reporting on a missing snapshot, causing a
+    40 s restore_failed after the store update).
+  - Raw `install` API now refuses non-store packages (title != Gizzy Store);
+    web UI Open calls switch_app for library apps, Launch calls launch_lib
+    when a.lib.  Verified: switch playlet -> app-b saved playlet snapshot
+    (1884 B, Playlet section), wiped registry (no /nvram/reg/6c5b* files
+    while hello-world ran), switch back saved app-b as {"sections":{}} and
+    restored playlet (registry file back, Playlet foreground).  delete_data
+    on a non-installed app stays fast (2 s) and leaves the registry alone.

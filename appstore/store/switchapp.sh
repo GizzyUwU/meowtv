@@ -9,6 +9,7 @@
 # /nvram/appstore/run/switch.status and the store log.
 BB=/tmp/appstore/bin/busybox
 AC=/nvram/appstore
+RT=/tmp/appstore
 B=http://127.0.0.1:18080/cgi-bin/api
 ECP=http://127.0.0.1:8060
 ST=$AC/run/switch.status
@@ -21,33 +22,76 @@ post() { "$BB" wget -q -O - --post-data="" "$1" 2>/dev/null; }
 
 wait_job() {
     i=0
-    while [ -f "$AC/helper.job" ] && [ $i -lt 40 ]; do
-        "$BB" sleep 1; i=$((i + 1))
+    while [ -f "$AC/helper.job" ] && [ $i -lt 200 ]; do
+        "$BB" usleep 200000; i=$((i + 1))
     done
 }
 
-run_helper() { # mode app
+run_helper() { # mode app ; returns 1 if the helper did not finish the job
+    # The helper is bundled with the store (tools/reghelper.zip) and installed
+    # straight into devlib, so it does not depend on a reghelper.zip sitting
+    # in the user-visible library.
+    hz=$AC/tools/reghelper.zip
+    [ -f "$hz" ] || hz=$RT/tools/reghelper.zip
+    [ -f "$hz" ] || return 1
     post "$B/helper_job_set?mode=$1&app=$2"
-    post "$B/install_lib?name=reghelper.zip&launch=0&track=0"
+    # helper_install writes the installed zip's md5 to this marker;
+    # install_lib removes it when an app replaces the helper, so save+restore
+    # in one switch only installs once, and a store update with a newer
+    # helper always reinstalls it.
+    hmd5=$("$BB" md5sum "$hz" 2>/dev/null | "$BB" cut -d' ' -f1)
+    imd5=$("$BB" cat "$RT/run/helper.installed" 2>/dev/null | "$BB" head -1)
+    if [ -z "$hmd5" ] || [ "$hmd5" != "$imd5" ]; then
+        post "$B/helper_install"
+        imd5=$("$BB" cat "$RT/run/helper.installed" 2>/dev/null | "$BB" head -1)
+        if [ -z "$hmd5" ] || [ "$hmd5" != "$imd5" ]; then
+            "$BB" rm -f "$AC/helper.job"
+            return 1
+        fi
+    fi
     post "$ECP/launch/devlib"
     wait_job
+    if [ -f "$AC/helper.job" ]; then
+        # Timed out: the helper never reported; do not pretend it ran.
+        "$BB" rm -f "$AC/helper.job"
+        return 1
+    fi
     post "$ECP/keypress/Home"
-    "$BB" sleep 3
+    "$BB" usleep 500000
+    return 0
+}
+
+active_id() {
+    "$BB" wget -q -O - "$ECP/query/active-app" 2>/dev/null |
+        "$BB" sed -n 's/.*<app id="\([^"]*\)".*/\1/p' | "$BB" head -1
 }
 
 target=$1
 [ -n "$target" ] || exit 1
 "$BB" mkdir -p "$AC/run"
 : > "$ST"
+CLEAN=$AC/run/registry.clean
 
 case "$target" in
 delete:*)
     app=${target#delete:}
     say "delete_$app"
-    run_helper clear "$app"
+    cur=$("$BB" cat "$AC/devlib.name" 2>/dev/null)
+    was_dev=0
+    [ "$(active_id)" = dev ] && was_dev=1
+    if [ "$cur" = "$app" ]; then
+        # The app is the one installed in devlib: wipe the live devlib
+        # registry through the helper (the slot is single-app).
+        if run_helper clear "$app"; then
+            "$BB" touch "$CLEAN"
+        fi
+        "$BB" rm -f "$AC/devlib.name"
+    fi
     "$BB" rm -rf "$AC/data/$app"
-    "$BB" rm -f "$AC/devlib.name"
     say deleted
+    # The helper ran in devlib and closed the store channel; bring the store
+    # back if it was the foreground app when delete was requested.
+    [ "$was_dev" = 1 ] && post "$ECP/launch/dev"
     exit 0
     ;;
 esac
@@ -61,13 +105,31 @@ if [ "$cur" = "$target" ]; then
 fi
 
 if [ -n "$cur" ]; then
-    run_helper save "$cur"
-    say saved
+    if run_helper save "$cur"; then
+        "$BB" rm -f "$CLEAN"
+        say saved
+    else
+        say save_failed
+        exit 1
+    fi
 fi
 
-if [ -f "$AC/data/$target/registry.json" ]; then
-    run_helper restore "$target"
-    say restored
+# The target always starts from its own snapshot or an empty registry; never
+# from the previous app's data.  Skip the wipe only when the registry is
+# known empty (registry.clean) and the target has no snapshot.
+if [ -f "$AC/data/$target/registry.json" ] || [ ! -f "$CLEAN" ]; then
+    if run_helper restore "$target"; then
+        if [ -f "$AC/data/$target/registry.json" ]; then
+            "$BB" rm -f "$CLEAN"
+        else
+            "$BB" touch "$CLEAN"
+        fi
+        say restored
+    else
+        say restore_failed
+        [ -n "$cur" ] && post "$B/install_lib?name=$cur&launch=0&track=0"
+        exit 1
+    fi
 fi
 
 post "$B/install_lib?name=$target&launch=1"

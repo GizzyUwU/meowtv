@@ -99,6 +99,7 @@ button.danger { background: transparent; color: var(--bad); border: 1px solid #5
   color: var(--accent); font-size: .68rem; font-weight: 600;
   text-transform: uppercase; letter-spacing: .06em; vertical-align: 1px;
 }
+.badge.lib { border-color: #1f4d2a; color: var(--good); }
 .hint { font-size: .78rem; margin: .8rem 0 0; }
 .actions { display: flex; gap: .4rem; }
 .progress {

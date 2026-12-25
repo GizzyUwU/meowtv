@@ -53,7 +53,35 @@ Open it once from the web UI (or install it with the API). On launch it:
 - lists the packages in the library (hiding the store channel itself), with the
   selected app's channel poster,
 - opens the selected app (`OK`) in the separate `devlib` slot, so the store stays installed in `dev`,
+- opens the delete menu with `Info`: `OK` calls `api/delete` (removes the
+  library package, its saved data and, if it is installed in `devlib`,
+  uninstalls it from the device); `Left`/`Right` switches to delete saved
+  data only (`api/delete_data`); `Back` cancels. Deleting saved data for the
+  app installed in `devlib` briefly runs the bundled registry helper there,
+  which wipes the devlib registry; the store channel relaunches itself when
+  the helper finishes,
+- polls `/cgi-bin/api/apps` every ~3 s while open and refreshes the list when
+  it changes, so apps uploaded, installed or removed from the web UI appear
+  without relaunching the channel (a changed listing triggers a full reload,
+  icons included; unchanged polls do not rebuild the list or move focus),
 - shows "No apps in the library yet" when there is nothing to open.
+
+## Updating the store itself
+
+The web UI has an **Update store** section (`POST /cgi-bin/api/selfupdate`)
+that accepts either half of the appstore:
+
+- `store.zip` (bundle of `store/` built like `deploy.sh` does) updates the
+  daemon/web UI files in `/nvram/appstore` and `/tmp/appstore` and restarts
+  the daemon; the page reloads and `status.store_version` shows the new
+  version.
+- `gizzy-store.zip` (built by `selector.sh`) replaces the library copy and
+  installs the new store channel into the `dev` slot.
+
+`api/delete?name=<pkg>` now also uninstalls the app from `devlib`
+(`plugin_install` `mysubmit=DeleteLib`) when that package is the installed
+one, and removes its saved data snapshot. Deleting the active dev-slot
+package is refused; use Update store instead.
 
 The official Roku `hello-world.zip` sample has been used to verify that
 ordinary Roku apps install and launch through the channel.
@@ -68,6 +96,10 @@ slot. The store uses this for its Open button:
 
 - The TV channel asks the daemon to install the selected library package with
   `InstallLib`, then launches `devlib`.
+- Each app's saved registry is isolated: `switch_app` saves the current
+  app's registry to `/nvram/appstore/data/<pkg>/registry.json`, wipes the
+  devlib registry and restores the target's snapshot (or starts empty when it
+  has none). The web UI's Open button uses the same path.
 - `devlib` holds one app at a time; the library keeps every package, so
   switching just reinstalls the chosen one.
 - The store remains installed in `dev` and can be relaunched from the Home

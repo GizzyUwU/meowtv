@@ -6,6 +6,7 @@ const TOKEN_KEY = 'gizzy.store.token';
 let token = new URLSearchParams(location.search).get('t') || localStorage.getItem(TOKEN_KEY) || '';
 let apps = [];
 let busy = false;
+let pollTimer = null;
 
 // ------------------------------------------------------------------ utils --
 function toast(msg, kind) {
@@ -44,6 +45,7 @@ function unlock() {
   $('auth').classList.add('hidden');
   $('lib').classList.remove('hidden');
   $('up').classList.remove('hidden');
+  $('selfup').classList.remove('hidden');
   refresh();
   pollStatus();
 }
@@ -53,6 +55,7 @@ function lock() {
   localStorage.removeItem(TOKEN_KEY);
   $('lib').classList.add('hidden');
   $('up').classList.add('hidden');
+  $('selfup').classList.add('hidden');
   $('auth').classList.remove('hidden');
   $('token').focus();
 }
@@ -102,6 +105,11 @@ async function refresh() {
     if (a.active) {
       const badge = document.createElement('span');
       badge.className = 'badge';
+      badge.textContent = 'store';
+      title.append(badge);
+    } else if (a.lib) {
+      const badge = document.createElement('span');
+      badge.className = 'badge lib';
       badge.textContent = 'installed';
       title.append(badge);
     }
@@ -115,8 +123,8 @@ async function refresh() {
     actions.append(
       mkBtn(a.active ? 'Relaunch' : 'Open', () => install(a)),
       mkBtn('Launch', () => launch(a), 'ghost'),
-      mkBtn('Delete', () => remove(a), 'danger'),
     );
+    if (!a.active) actions.append(mkBtn('Delete', () => remove(a), 'danger'));
 
     li.append(meta, actions);
     ul.append(li);
@@ -136,12 +144,29 @@ $('refresh').onclick = refresh;
 // ---------------------------------------------------------------- actions --
 async function install(a) {
   busy = true;
-  toast(`Switching to ${a.title || a.name}\u2026`);
+  if (a.active) {
+    // The store channel itself lives in the dev slot: reinstall/relaunch it.
+    toast(`Relaunching ${a.title || a.name}\u2026`);
+    try {
+      const j = await api('install', { name: a.name }, { method: 'POST' });
+      const extra = j.dev_status || j.output || '';
+      toast(`Relaunched ${a.title || a.name}${extra ? `\n${extra}` : ''}`, 'good');
+      setTimeout(pollStatus, 1500);
+    } catch (e) {
+      toast(e.message, 'bad');
+    } finally {
+      busy = false;
+      refresh();
+    }
+    return;
+  }
+  // Library apps open in the devlib slot through switch_app so each app gets
+  // its own saved registry data and the store stays installed in dev.
+  toast(`Opening ${a.title || a.name}\u2026`);
   try {
-    const j = await api('install', { name: a.name }, { method: 'POST' });
-    const extra = j.dev_status || j.output || '';
-    toast(`${a.active ? 'Relaunched' : 'Opened'} ${a.title || a.name}${extra ? `\n${extra}` : ''}`, 'good');
-    setTimeout(pollStatus, 1500);
+    await api('switch_app', { name: a.name });
+    toast(`Opening ${a.title || a.name} on the TV\u2026`, 'good');
+    setTimeout(pollStatus, 2500);
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -153,7 +178,8 @@ async function install(a) {
 async function launch(a) {
   busy = true;
   try {
-    await api('launch', {}, { method: 'POST' });
+    if (a && a.lib) await api('launch_lib', {}, { method: 'POST' });
+    else await api('launch', {}, { method: 'POST' });
     toast(`Launched ${a.title || a.name}`, 'good');
     setTimeout(pollStatus, 1200);
   } catch (e) {
@@ -164,11 +190,12 @@ async function launch(a) {
 }
 
 async function remove(a) {
-  if (!confirm(`Delete ${a.name} from the library?`)) return;
+  const extra = a.lib ? ' It is installed in the devlib slot and will be uninstalled from the TV.' : '';
+  if (!confirm(`Delete ${a.title || a.name} from the store?${extra}`)) return;
   busy = true;
   try {
-    await api('delete', { name: a.name }, { method: 'POST' });
-    toast('Deleted', 'good');
+    const j = await api('delete', { name: a.name }, { method: 'POST' });
+    toast(j.uninstalled ? 'Deleted and uninstalled' : 'Deleted', 'good');
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -215,8 +242,49 @@ $('send').onclick = () => {
   xhr.send(f);
 };
 
+// -------------------------------------------------------------- self-update --
+$('selfSend').onclick = () => {
+  const f = $('selfFile').files[0];
+  if (!f) { toast('Pick a store bundle (store.zip) or store channel (gizzy-store.zip) first', 'bad'); return; }
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', apiUrl('selfupdate'));
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  $('selfProgress').classList.remove('hidden');
+  $('selfBar').style.width = '0%';
+  $('selfSend').disabled = true;
+
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) $('selfBar').style.width = (e.loaded / e.total * 100).toFixed(0) + '%';
+  };
+  xhr.onload = () => {
+    $('selfSend').disabled = false;
+    let j = {};
+    try { j = JSON.parse(xhr.responseText); } catch (e) {}
+    if (j.ok) {
+      $('selfFile').value = '';
+      if (j.kind === 'store') {
+        toast(`Store updated to ${j.store_version || 'new version'} — restarting web UI…`, 'good');
+        setTimeout(() => location.reload(), 2800);
+      } else {
+        const extra = j.dev_status || j.output || '';
+        toast(`Store channel updated${extra ? `\n${extra}` : ''}`, 'good');
+        refresh();
+      }
+    } else {
+      toast(j.error || `Update failed (${xhr.status})`, 'bad');
+    }
+    setTimeout(() => $('selfProgress').classList.add('hidden'), 800);
+  };
+  xhr.onerror = () => {
+    $('selfSend').disabled = false;
+    $('selfProgress').classList.add('hidden');
+    toast('Update failed', 'bad');
+  };
+  xhr.send(f);
+};
+
 // ----------------------------------------------------------------- status --
-let pollTimer = null;
 async function pollStatus() {
   clearTimeout(pollTimer);
   if (!token) return;
@@ -225,6 +293,7 @@ async function pollStatus() {
     const label = j.active_title || j.active_package || j.active;
     const bits = [j.active ? `active: ${label}` : 'no active app'];
     if (typeof j.free === 'number') bits.push(`${fmtSize(j.free)} free`);
+    if (j.store_version) bits.push(`store ${j.store_version}`);
     $('status').textContent = bits.join(' \u00b7 ');
   } catch (e) {
     $('status').textContent = 'offline';

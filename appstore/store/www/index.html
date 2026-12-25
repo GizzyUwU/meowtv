@@ -34,7 +34,8 @@
     </div>
     <ul id="apps"></ul>
     <p class="muted hint">Roku has one sideload slot: <b>Open</b> installs that app
-      and replaces the running one. Each app's saved data stays on the device.</p>
+      and replaces the running one. Each app's saved data stays on the device.
+      <b>Delete</b> removes the package and uninstalls it from the TV.</p>
     <p id="empty" class="muted hidden">No packages yet. Upload a channel zip below.</p>
   </section>
 
@@ -45,6 +46,19 @@
       <button id="send">Upload</button>
     </div>
     <div id="progress" class="progress hidden"><div id="bar"></div></div>
+  </section>
+
+  <section id="selfup" class="card hidden">
+    <h2>Update store</h2>
+    <p class="muted hint">Upload a Gizzy Store update: a store bundle
+      (<code>store.zip</code> from <code>appstore/deploy.sh</code>) updates the
+      web UI/API and restarts the store; a store channel
+      (<code>gizzy-store.zip</code>) replaces the TV store channel.</p>
+    <div class="row">
+      <input id="selfFile" type="file" accept=".zip,.pkg">
+      <button id="selfSend">Update store</button>
+    </div>
+    <div id="selfProgress" class="progress hidden"><div id="selfBar"></div></div>
   </section>
 </main>
 

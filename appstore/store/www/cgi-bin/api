@@ -27,6 +27,8 @@ MIN_FREE=${MIN_FREE:-20971520}
 ECP=${ECP:-http://127.0.0.1:8060}
 DEVCGI_HOME=${DEVCGI_HOME:-/www}
 INCOMING=$NVRAM/incoming
+# Reported by status; bump when the store web UI / API changes.
+STORE_VERSION=${STORE_VERSION:-2026-12-25.11}
 
 TMPD=/tmp/store.$$
 "$BB" mkdir -p "$TMPD"
@@ -296,6 +298,105 @@ ecp_post() {
     "$BB" wget -q -O "$TMPD/ecp.out" --post-data='' "$ECP$1" 2>/dev/null
 }
 
+# POST /plugin_install on the dev web server (:80) with Digest auth.
+#   dev_post <mysubmit> [autolaunch] [archive_path] [archive_name]
+# Empty autolaunch/archive_path are omitted (e.g. DeleteLib needs neither).
+# Sets DPOST_OUT (concise response text) and DPOST_STATUS (dev.status).
+# Uses curl when present, else busybox nc (binary-safe multipart; wget
+# --post-file truncates at the first NUL and this busybox httpd has no
+# reverse-proxy support).
+dev_post() {
+    d_mode=$1; d_auto=${2:-}; d_path=${3:-}; d_name=${4:-}
+    if [ "${INSTALL_METHOD:-auto}" = curl ] && command -v curl >/dev/null 2>&1; then
+        if [ -n "$d_path" ]; then
+            DPOST_OUT=$(curl -s --digest -u rokudev:rokudev -m 120 -H "Expect:" \
+                -F "mysubmit=$d_mode" -F "dev_autolaunch=${d_auto:-1}" \
+                -F "archive=@$d_path" \
+                "http://127.0.0.1:80/plugin_install" 2>&1)
+        else
+            DPOST_OUT=$(curl -s --digest -u rokudev:rokudev -m 120 -H "Expect:" \
+                -F "mysubmit=$d_mode" \
+                "http://127.0.0.1:80/plugin_install" 2>&1)
+        fi
+    else
+        b="----store$$$("$BB" date +%s)"
+        body=$TMPD/body
+        {
+            printf '%s\r\n' "--$b"
+            printf 'Content-Disposition: form-data; name="mysubmit"\r\n\r\n'
+            printf '%s\r\n' "$d_mode"
+            if [ -n "$d_auto" ]; then
+                printf '%s\r\n' "--$b"
+                printf 'Content-Disposition: form-data; name="dev_autolaunch"\r\n\r\n'
+                printf '%s\r\n' "$d_auto"
+            fi
+            if [ -n "$d_path" ]; then
+                printf '%s\r\n' "--$b"
+                printf 'Content-Disposition: form-data; name="archive"; filename="%s"\r\n' "$d_name"
+                printf 'Content-Type: application/octet-stream\r\n\r\n'
+                "$BB" cat "$d_path"
+                printf '\r\n'
+            fi
+            printf '%s\r\n' "--$b--"
+        } > "$body"
+        len=$("$BB" wc -c < "$body")
+
+        # Digest auth for the dev server (realm/user/pass rokudev).  The
+        # nonce is only in the 401 response headers; busybox wget -S prints
+        # just the status line, so fetch the challenge with nc.
+        # Note: /nvram/mongoose/.htpasswd is NOT the Digest HA1; the working
+        # HA1 is md5("rokudev:rokudev:rokudev").
+        printf 'GET /plugin_install HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
+            "$BB" timeout 15 "$BB" nc 127.0.0.1 80 > "$TMPD/chal" 2>/dev/null || true
+        nonce=$("$BB" sed -n 's/.*nonce="\([^"]*\)".*/\1/p' "$TMPD/chal" | "$BB" head -1)
+        qop=$("$BB" sed -n 's/.*qop="\([^"]*\)".*/\1/p' "$TMPD/chal" | "$BB" head -1)
+        HA1=$(printf 'rokudev:rokudev:rokudev' | "$BB" md5sum | "$BB" cut -d' ' -f1)
+        HA2=$(printf 'POST:/plugin_install' | "$BB" md5sum | "$BB" cut -d' ' -f1)
+        cnonce="$("$BB" date +%s)$$"
+        ncount=00000001
+        AUTH=""
+        if [ -n "$nonce" ]; then
+            if [ -n "$qop" ]; then
+                resp=$(printf '%s:%s:%s:%s:auth:%s' "$HA1" "$nonce" "$ncount" \
+                    "$cnonce" "$HA2" | "$BB" md5sum | "$BB" cut -d' ' -f1)
+                AUTH="Digest username=\"rokudev\", realm=\"rokudev\", nonce=\"$nonce\", uri=\"/plugin_install\", qop=auth, nc=$ncount, cnonce=\"$cnonce\", response=\"$resp\""
+            else
+                resp=$(printf '%s:%s:%s' "$HA1" "$nonce" "$HA2" |
+                    "$BB" md5sum | "$BB" cut -d' ' -f1)
+                AUTH="Digest username=\"rokudev\", realm=\"rokudev\", nonce=\"$nonce\", uri=\"/plugin_install\", response=\"$resp\""
+            fi
+        fi
+
+        # Send the request directly with busybox nc: it copies stdin to the
+        # socket byte-for-byte.
+        {
+            printf 'POST /plugin_install HTTP/1.0\r\n'
+            [ -n "$AUTH" ] && printf 'Authorization: %s\r\n' "$AUTH"
+            printf 'Host: 127.0.0.1\r\n'
+            printf 'Content-Type: multipart/form-data; boundary=%s\r\n' "$b"
+            printf 'Content-Length: %s\r\n' "$len"
+            printf 'Connection: close\r\n'
+            printf '\r\n'
+            "$BB" cat "$body"
+        } | "$BB" timeout 60 "$BB" nc 127.0.0.1 80 > "$TMPD/resp" 2> "$TMPD/err"
+        # The installer page embeds params JSON with a "messages" array (e.g.
+        # "Identical to previous version -- not replacing."). Prefer that
+        # concise message over the stripped HTML chrome.
+        msg=$("$BB" sed -n 's/.*"messages":\[{"text":"\([^"]*\)".*/\1/p' "$TMPD/resp" 2>/dev/null |
+            "$BB" head -1)
+        out=$("$BB" sed -e 's/<[^>]*>/ /g' "$TMPD/resp" 2>/dev/null |
+            "$BB" tr -s ' \t\r\n' ' ')
+        [ -n "$msg" ] && out=$msg
+        [ -s "$TMPD/err" ] && out="$out $("$BB" cat "$TMPD/err")"
+        DPOST_OUT=$out
+    fi
+    DPOST_STATUS=""
+    if [ -f "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" ]; then
+        DPOST_STATUS=$("$BB" cat "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" 2>/dev/null |
+            "$BB" tr -s ' \t\r\n' ' ')
+    fi
+}
+
 # -------------------------------------------------------------- auth gate ---
 # The on-TV store channel talks to this daemon over loopback, so requests from
 # 127.0.0.1 are trusted.  Everything else (the web UI on the LAN) needs either
@@ -383,18 +484,36 @@ helper_snapshot)
     printf '\n'
     exit 0
     ;;
+helper_install)
+    # Install the store's bundled registry helper into the devlib slot
+    # without putting it in the user-visible library (loopback only).
+    [ "$LOCAL" = 1 ] || fail "loopback only"
+    pkg=$AC/tools/reghelper.zip
+    [ -f "$pkg" ] || pkg=$RT/tools/reghelper.zip
+    [ -f "$pkg" ] || fail "reghelper.zip missing"
+    "$BB" rm -f "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" 2>/dev/null
+    dev_post InstallLib 0 "$pkg" reghelper.zip
+    case "$DPOST_STATUS" in
+        *Success*)
+            "$BB" mkdir -p "$RT/run" 2>/dev/null
+            "$BB" md5sum "$pkg" 2>/dev/null | "$BB" cut -d' ' -f1 > "$RT/run/helper.installed" 2>/dev/null ;;
+    esac
+    ok "\"dev_status\":$(json_str "$DPOST_STATUS")"
+    ;;
 helper_report)
-    # The on-device helper channel dumps/restores the shared devlib registry
-    # through roRegistry; the dump arrives as the POST body.
+    # The on-device helper channel dumps/restores/clears the shared devlib
+    # registry through roRegistry; a dump arrives as the POST body.
     [ "$LOCAL" = 1 ] || fail "loopback only"
     name=$(qs_get name 2>/dev/null || true)
     safe_id "$name" || fail "bad name"
+    sz=0
     case "$name" in
         *_restored|*_cleared) ;;  # completion marker, nothing to store
-        *) "$BB" mkdir -p "$AC/data/$name"; "$BB" cat > "$AC/data/$name/registry.json" ;;
+        *) "$BB" mkdir -p "$AC/data/$name"; "$BB" cat > "$AC/data/$name/registry.json"
+           sz=$("$BB" wc -c < "$AC/data/$name/registry.json") ;;
     esac
     "$BB" rm -f "$AC/helper.job"
-    ok "\"saved\":$(json_str "$name"),\"size\":$("$BB" wc -c < "$AC/data/$name/registry.json")"
+    ok "\"saved\":$(json_str "$name"),\"size\":$sz"
     ;;
 uilog)
     # Recent debug lines from the TV channel (tail as one JSON string).
@@ -408,7 +527,7 @@ status)
     for f in "$LIB"/*.zip "$LIB"/*.pkg; do [ -f "$f" ] && npk=$((npk + 1)); done
     pin_set=false; [ -f "$PIN_FILE" ] && pin_set=true
     avail=$(free_bytes "$NVRAM")
-    ok "\"free\":${avail:-0},\"min_free\":$MIN_FREE,\"active\":$(json_str "$(active_app)"),\"active_title\":$(json_str "$(active_title)"),\"active_package\":$(json_str "$(active_pkg 2>/dev/null || true)"),\"port\":$PORT,\"packages\":$npk,\"pin_set\":$pin_set"
+    ok "\"free\":${avail:-0},\"min_free\":$MIN_FREE,\"active\":$(json_str "$(active_app)"),\"active_title\":$(json_str "$(active_title)"),\"active_package\":$(json_str "$(active_pkg 2>/dev/null || true)"),\"port\":$PORT,\"packages\":$npk,\"pin_set\":$pin_set,\"store_version\":\"$STORE_VERSION\""
     ;;
 icon)
     name=$(qs_get name 2>/dev/null || true)
@@ -436,16 +555,95 @@ upload)
     if [ "$("$BB" head -c 2 "$tmp")" != "PK" ]; then
         "$BB" rm -f "$tmp"; fail "not a zip package"
     fi
+    # A store bundle is not a channel package: it must go through selfupdate.
+    d=$TMPD/chk; "$BB" rm -rf "$d"; "$BB" mkdir -p "$d"
+    "$BB" unzip -o -q "$tmp" store.sh www/cgi-bin/api -d "$d" 2>/dev/null
+    if [ -f "$d/store.sh" ] && [ -f "$d/www/cgi-bin/api" ]; then
+        "$BB" rm -f "$tmp"; fail "this is a Gizzy Store bundle; upload it under Update store"
+    fi
     "$BB" mv -f "$tmp" "$LIB/$name"
     "$BB" rm -f "$ICOND/$name" "$ICOND/$name.ct"
     ok "\"name\":$(json_str "$name"),\"size\":$sz"
     ;;
 delete)
+    # Delete an app from the store: remove the library package, its saved
+    # data snapshot and, if it is installed in the devlib slot, uninstall it
+    # from the device (plugin_install DeleteLib).
     name=$(qs_get name 2>/dev/null || true)
     safe_name "$name" || fail "bad package name"
     [ -f "$LIB/$name" ] || fail "package not found"
+    act=$(active_pkg 2>/dev/null || true)
+    [ "$name" = "$act" ] && fail "cannot delete the active package (upload a store update instead)"
+    for s in $SLOTS; do
+        [ "$(slot_map "$s")" = "$name" ] && slot_release "$s" >/dev/null 2>&1
+    done
+    uninstalled=false
+    if [ "$(active_lib)" = "$name" ]; then
+        # Uninstall the devlib slot; close the app first if it is foreground.
+        [ "$(active_app)" = devlib ] && { ecp_post /keypress/Home; "$BB" sleep 1; }
+        dev_post DeleteLib
+        uninstalled=true
+        "$BB" rm -f "$AC/devlib.name"
+    fi
     "$BB" rm -f "$LIB/$name" "$ICOND/$name" "$ICOND/$name.ct"
-    ok
+    "$BB" rm -rf "$AC/data/$name"
+    ok "\"name\":$(json_str "$name"),\"uninstalled\":$uninstalled"
+    ;;
+selfupdate)
+    # Update the store itself from an uploaded zip:
+    #  - store bundle (store.zip from appstore/deploy.sh: has store.sh and
+    #    www/cgi-bin/api): replace the daemon/web UI files in /nvram/appstore
+    #    and the /tmp/appstore runtime, then restart the store daemon;
+    #  - store channel (gizzy-store.zip, manifest title=Gizzy Store): replace
+    #    library/gizzy-store.zip and install it into the dev slot.
+    [ "$REQUEST_METHOD" = POST ] || fail "POST required"
+    tmp=$TMPD/selfupdate.zip
+    "$BB" head -c "$MAX" > "$tmp" || { "$BB" rm -f "$tmp"; fail "write failed"; }
+    sz=$("$BB" wc -c < "$tmp" 2>/dev/null)
+    if [ -z "$sz" ] || [ "$sz" -lt 100 ]; then
+        "$BB" rm -f "$tmp"; fail "empty or truncated upload"
+    fi
+    if [ "$("$BB" head -c 2 "$tmp")" != "PK" ]; then
+        "$BB" rm -f "$tmp"; fail "not a zip package"
+    fi
+    d=$TMPD/selfnew
+    "$BB" rm -rf "$d"; "$BB" mkdir -p "$d"
+    "$BB" unzip -o -q "$tmp" store.sh www/cgi-bin/api www/index.html -d "$d" 2>/dev/null
+    if [ -f "$d/store.sh" ] && [ -f "$d/www/cgi-bin/api" ] && [ -f "$d/www/index.html" ]; then
+        "$BB" unzip -o -q "$tmp" -d "$d" 2>/dev/null || fail "could not unpack store bundle"
+        # Install files atomically (.new + mv) over the persistent store and
+        # the runtime; persistent state dirs are not in the bundle and stay.
+        for base in "$AC" "$RT"; do
+            [ -d "$base" ] || continue
+            ( cd "$d" && "$BB" find . -type f | while IFS= read -r f; do
+                rel=${f#./}
+                case "$rel" in README.md) continue ;; esac
+                dst=$base/$rel
+                "$BB" mkdir -p "${dst%/*}" 2>/dev/null
+                "$BB" cp -f "$f" "$dst.new" && "$BB" mv -f "$dst.new" "$dst"
+            done )
+        done
+        "$BB" chmod 755 "$RT/store.sh" "$RT/bin/busybox" "$AC/store.sh" "$AC/bin/busybox" 2>/dev/null
+        "$BB" chmod 755 "$AC/www/cgi-bin/api" "$RT/www/cgi-bin/api" 2>/dev/null
+        # Report the version of the uploaded bundle (this running script is
+        # still the old one until the daemon restarts).
+        newver=$("$BB" sed -n 's/^STORE_VERSION=\${STORE_VERSION:-\(.*\)}$/\1/p' "$d/www/cgi-bin/api" | "$BB" head -1)
+        # Restart the daemon after this response has been sent.
+        "$BB" setsid "$BB" sh -c "sleep 2; $BB sh $RT/store.sh restart" >/dev/null 2>&1 </dev/null &
+        ok "\"kind\":\"store\",\"size\":$sz,\"restarted\":true,\"store_version\":$(json_str "${newver:-$STORE_VERSION}")"
+        exit 0
+    fi
+    "$BB" rm -rf "$d"; "$BB" mkdir -p "$d"
+    "$BB" unzip -o -q "$tmp" manifest -d "$d" 2>/dev/null
+    if [ -f "$d/manifest" ] && "$BB" grep -q '^title=Gizzy Store' "$d/manifest"; then
+        "$BB" cp -f "$tmp" "$LIB/gizzy-store.zip"
+        "$BB" rm -f "$ICOND/gizzy-store.zip" "$ICOND/gizzy-store.zip.ct"
+        "$BB" rm -f "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" 2>/dev/null
+        dev_post Install 0 "$LIB/gizzy-store.zip" "gizzy-store.zip"
+        ok "\"kind\":\"channel\",\"size\":$sz,\"dev_status\":$(json_str "$DPOST_STATUS"),\"output\":$(json_str "$(printf '%s' "$DPOST_OUT" | "$BB" cut -c1-300)")"
+        exit 0
+    fi
+    fail "not a Gizzy Store update (expected store.zip bundle or gizzy-store.zip channel)"
     ;;
 install|install_lib)
     # install: replaces the single dev slot (the store itself).
@@ -455,6 +653,12 @@ install|install_lib)
     safe_name "$name" || fail "bad package name"
     pkg=$LIB/$name
     [ -f "$pkg" ] || fail "package not found: $name"
+    if [ "$ACT" = install ]; then
+        # Only the store channel may live in the dev slot; library apps must
+        # go through switch_app so they run in devlib with isolated data.
+        "$BB" unzip -p "$pkg" manifest 2>/dev/null | "$BB" grep -q '^title=Gizzy Store' ||
+            fail "install only replaces the store channel; use switch_app for library apps"
+    fi
     autolaunch=$(qs_get launch 2>/dev/null || true)
     case "$autolaunch" in 0|1) ;; *) autolaunch=1 ;; esac
     track=$(qs_get track 2>/dev/null || true)
@@ -463,88 +667,13 @@ install|install_lib)
     [ "${avail:-0}" -ge "$MIN_FREE" ] ||
         fail "not enough space: $(( ${avail:-0} / 1048576 )) MB free, need $(( MIN_FREE / 1048576 )) MB"
     "$BB" rm -f "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" 2>/dev/null
-
-    if [ "${INSTALL_METHOD:-auto}" = curl ] && command -v curl >/dev/null 2>&1; then
-        out=$(curl -s --digest -u rokudev:rokudev -m 120 -H "Expect:" \
-            -F "mysubmit=$mode" -F "dev_autolaunch=$autolaunch" \
-            -F "archive=@$pkg" \
-            "http://127.0.0.1:80/plugin_install" 2>&1)
-    else
-        # Build the multipart body once.
-        b="----store$$$("$BB" date +%s)"
-        body=$TMPD/body
-        {
-            printf '%s\r\n' "--$b"
-            printf 'Content-Disposition: form-data; name="mysubmit"\r\n\r\n'
-            printf '%s\r\n' "$mode"
-            printf '%s\r\n' "--$b"
-            printf 'Content-Disposition: form-data; name="dev_autolaunch"\r\n\r\n'
-            printf '%s\r\n' "$autolaunch"
-            printf '%s\r\n' "--$b"
-            printf 'Content-Disposition: form-data; name="archive"; filename="%s"\r\n' "$name"
-            printf 'Content-Type: application/octet-stream\r\n\r\n'
-            "$BB" cat "$pkg"
-            printf '\r\n%s\r\n' "--$b--"
-        } > "$body"
-        len=$("$BB" wc -c < "$body")
-
-        # Digest auth for the dev server (realm/user/pass rokudev).  The
-        # nonce is only in the 401 response headers; busybox wget -S prints
-        # just the status line, so fetch the challenge with nc.
-        # Note: /nvram/mongoose/.htpasswd is NOT the Digest HA1; the working
-        # HA1 is md5("rokudev:rokudev:rokudev").
-        printf 'GET /plugin_install HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
-            "$BB" timeout 15 "$BB" nc 127.0.0.1 80 > "$TMPD/chal" 2>/dev/null || true
-        nonce=$("$BB" sed -n 's/.*nonce="\([^"]*\)".*/\1/p' "$TMPD/chal" | "$BB" head -1)
-        qop=$("$BB" sed -n 's/.*qop="\([^"]*\)".*/\1/p' "$TMPD/chal" | "$BB" head -1)
-        HA1=$(printf 'rokudev:rokudev:rokudev' | "$BB" md5sum | "$BB" cut -d' ' -f1)
-        HA2=$(printf 'POST:/plugin_install' | "$BB" md5sum | "$BB" cut -d' ' -f1)
-        cnonce="$("$BB" date +%s)$$"
-        ncount=00000001
-        AUTH=""
-        if [ -n "$nonce" ]; then
-            if [ -n "$qop" ]; then
-                resp=$(printf '%s:%s:%s:%s:auth:%s' "$HA1" "$nonce" "$ncount" \
-                    "$cnonce" "$HA2" | "$BB" md5sum | "$BB" cut -d' ' -f1)
-                AUTH="Digest username=\"rokudev\", realm=\"rokudev\", nonce=\"$nonce\", uri=\"/plugin_install\", qop=auth, nc=$ncount, cnonce=\"$cnonce\", response=\"$resp\""
-            else
-                resp=$(printf '%s:%s:%s' "$HA1" "$nonce" "$HA2" |
-                    "$BB" md5sum | "$BB" cut -d' ' -f1)
-                AUTH="Digest username=\"rokudev\", realm=\"rokudev\", nonce=\"$nonce\", uri=\"/plugin_install\", response=\"$resp\""
-            fi
-        fi
-
-        # Send the request directly with busybox nc: it copies stdin to the
-        # socket byte-for-byte.  (wget --post-file truncates at the first NUL,
-        # and this busybox httpd was built without reverse-proxy support.)
-        {
-            printf 'POST /plugin_install HTTP/1.0\r\n'
-            [ -n "$AUTH" ] && printf 'Authorization: %s\r\n' "$AUTH"
-            printf 'Host: 127.0.0.1\r\n'
-            printf 'Content-Type: multipart/form-data; boundary=%s\r\n' "$b"
-            printf 'Content-Length: %s\r\n' "$len"
-            printf 'Connection: close\r\n'
-            printf '\r\n'
-            "$BB" cat "$body"
-        } | "$BB" timeout 60 "$BB" nc 127.0.0.1 80 > "$TMPD/resp" 2> "$TMPD/err"
-        # The installer page embeds params JSON with a "messages" array (e.g.
-        # "Identical to previous version -- not replacing."). Prefer that
-        # concise message over the stripped HTML chrome.
-        msg=$("$BB" sed -n 's/.*"messages":\[{"text":"\([^"]*\)".*/\1/p' "$TMPD/resp" 2>/dev/null |
-            "$BB" head -1)
-        out=$("$BB" sed -e 's/<[^>]*>/ /g' "$TMPD/resp" 2>/dev/null |
-            "$BB" tr -s ' \t\r\n' ' ')
-        [ -n "$msg" ] && out=$msg
-        [ -s "$TMPD/err" ] && out="$out $("$BB" cat "$TMPD/err")"
-    fi
-
-    status_txt=""
-    if [ -f "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" ]; then
-        status_txt=$("$BB" cat "$DEVCGI_HOME/cgi-bin/pkgs/dev.status" 2>/dev/null |
-            "$BB" tr -s ' \t\r\n' ' ')
-    fi
-    short=$(printf '%s' "$out" | "$BB" cut -c1-500)
+    dev_post "$mode" "$autolaunch" "$pkg" "$name"
+    status_txt=$DPOST_STATUS
+    short=$(printf '%s' "$DPOST_OUT" | "$BB" cut -c1-500)
     if [ "$ACT" = install_lib ]; then
+        # devlib no longer holds the helper (unless the helper was installed),
+        # and the registry is no longer known to be empty.
+        case "$name" in reghelper.zip) ;; *) "$BB" rm -f "$RT/run/helper.installed" "$AC/run/registry.clean" 2>/dev/null ;; esac
         [ "$track" != 0 ] && printf '%s\n' "$name" > "$AC/devlib.name"
         [ "$autolaunch" = 1 ] && ecp_post /launch/devlib
     fi
@@ -571,7 +700,7 @@ delete_data)
     safe_name "$name" || fail "bad package name"
     [ -f "$RT/switchapp.sh" ] || fail "switchapp.sh missing"
     "$BB" setsid "$BB" sh "$RT/switchapp.sh" "delete:$name" >/dev/null 2>&1 < /dev/null &
-    ok "\"started\":\"delete $(json_str "$name")\""
+    ok "\"started\":$(json_str "delete $name")"
     ;;
 switch_status)
     f=$AC/run/switch.status
@@ -627,6 +756,12 @@ slot_release)
 launch)
     ecp_post /launch/dev
     ok "\"active\":$(json_str "$(active_app)"),\"active_title\":$(json_str "$(active_title)")"
+    ;;
+launch_channel)
+    id=$(qs_get id 2>/dev/null || true)
+    safe_id "$id" || fail "bad app id"
+    ecp_post "/launch/$id"
+    ok "\"launched\":$(json_str "$id")"
     ;;
 home)
     ecp_post /keypress/Home

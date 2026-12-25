@@ -10,6 +10,15 @@
 # Expects /tmp/own/busybox from the root harness.  Idempotent.
 BB=/tmp/own/busybox
 [ -x "$BB" ] || BB=/tmp/appstore/bin/busybox
+# The runtime dir is recreated below; if the only busybox is inside it, keep a
+# copy outside first.
+case "$BB" in
+    /tmp/appstore/*|*/tmp/appstore/*)
+        if [ -x "$BB" ]; then
+            "$BB" mkdir -p /tmp/own 2>/dev/null
+            "$BB" cp -f "$BB" /tmp/own/busybox 2>/dev/null && BB=/tmp/own/busybox
+        fi ;;
+esac
 REAL=${STORE_REAL_ROOT:-/proc/1/root}
 NVRAM=${STORE_NVRAM:-$REAL/nvram}
 DATA=${STORE_ROOT_DATA:-$NVRAM/appstore}
@@ -41,22 +50,90 @@ step() {
     echo "$("$BB" cut -d' ' -f1 /proc/uptime 2>/dev/null) $*" >> "$RUN/steps.log" 2>/dev/null
     "$BB" chroot "$REAL" /bin/busybox sh -c "echo 'store: $*' > /dev/kmsg" 2>/dev/null
 }
+# Stop a helper recorded in a pidfile, but only if that pid still runs a
+# command matching $2 (a stale pidfile from before a reboot must not kill an
+# unrelated process).
+kill_pidfile() {
+    [ -f "$1" ] || return 0
+    p=$("$BB" cat "$1" 2>/dev/null)
+    [ -n "$p" ] || return 0
+    if [ -r "/proc/$p/cmdline" ] &&
+       "$BB" tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | "$BB" grep -q "$2"; then
+        "$BB" kill "$p" 2>/dev/null
+    fi
+}
 step "setup start"
-if [ -f "$RUN/kmsg.pid" ]; then
-    old=$("$BB" cat "$RUN/kmsg.pid" 2>/dev/null)
-    [ -n "$old" ] && "$BB" kill "$old" 2>/dev/null
+
+# --- keep the exploit's /nvram footprint small ------------------------------
+# /nvram is shared with the stock channel packages (~80% used).  Prune
+# orphaned store artifacts (icons/data/backups for packages or slots that no
+# longer exist) and, if free space is still low, drop caches/logs so the
+# chain and install never run the device out of space.
+prune_store() {
+    for f in "$DATA"/icons/*; do
+        [ -f "$f" ] || continue
+        n=${f##*/}; n=${n%.ct}
+        [ -f "$DATA/library/$n" ] || "$BB" rm -f "$f" "$f.ct" 2>/dev/null
+    done
+    for d in "$DATA"/data/*; do
+        [ -d "$d" ] || continue
+        n=${d##*/}
+        case "$n" in
+            *_restored|*_cleared) "$BB" rm -rf "$d" 2>/dev/null; continue ;;
+        esac
+        [ -f "$DATA/library/$n" ] || "$BB" rm -rf "$d" 2>/dev/null
+    done
+    for f in "$DATA"/backup/*.orig.zip "$DATA"/backup/*.unloaded.orig "$DATA"/backup/*.zip; do
+        [ -e "$f" ] || continue
+        s=${f##*/}; s=${s%.orig.zip}; s=${s%.unloaded.orig}; s=${s%.zip}
+        [ -f "$DATA/slots/$s.name" ] || "$BB" rm -rf "$f" 2>/dev/null
+    done
+    for f in "$DATA"/slots/*.dir; do
+        [ -f "$f" ] || continue
+        s=${f##*/}; s=${s%.dir}
+        [ -f "$DATA/slots/$s.name" ] || "$BB" rm -f "$f" 2>/dev/null
+    done
+    "$BB" rm -f "$RUN/kmsg.log.1" "$RUN/switch.status" 2>/dev/null
+}
+nvram_free_kb() {
+    # statfs directly on the directory: df relies on the current mount table,
+    # which in the sandbox does not list the real root's /nvram mount.
+    set -- $("$BB" stat -f -c '%f %S' "$NVRAM" 2>/dev/null)
+    if [ -n "$1" ] && [ -n "$2" ]; then
+        echo $(( $1 * $2 / 1024 ))
+    else
+        "$BB" df -k "$NVRAM" 2>/dev/null | "$BB" awk 'END {print $4}'
+    fi
+}
+prune_store
+freekb=$(nvram_free_kb)
+if [ "${freekb:-0}" -lt 20480 ]; then
+    step "low space: ${freekb}KB free, pruning caches"
+    "$BB" rm -f "$RUN/kmsg.log.1" "$RUN/appwatch.log" "$RUN/hang.log" "$RUN/hb.log" 2>/dev/null
+    for f in "$DATA"/data/*/snap-*.tar; do
+        [ -f "$f" ] && "$BB" rm -f "$f" 2>/dev/null
+    done
+    for f in "$DATA"/icons/*; do
+        [ -f "$f" ] && "$BB" rm -f "$f" 2>/dev/null
+    done
+    freekb=$(nvram_free_kb)
 fi
-"$BB" chroot "$REAL" /bin/busybox setsid /bin/busybox sh -c \
-    'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; exec cat /dev/kmsg > /nvram/appstore/run/kmsg.log 2>&1' \
-    >/dev/null 2>&1 </dev/null &
+step "space: ${freekb:-?}KB free"
+
+kill_pidfile "$RUN/kmsg.pid" kmsg
+if [ -f "$DATA/kmsglog.sh" ]; then
+    "$BB" chroot "$REAL" /bin/busybox setsid /bin/busybox sh /nvram/appstore/kmsglog.sh \
+        >/dev/null 2>&1 </dev/null &
+else
+    "$BB" chroot "$REAL" /bin/busybox setsid /bin/busybox sh -c \
+        'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; exec cat /dev/kmsg > /nvram/appstore/run/kmsg.log 2>&1' \
+        >/dev/null 2>&1 </dev/null &
+fi
 echo $! > "$RUN/kmsg.pid" 2>/dev/null
 # Heartbeat/hang monitor: logs Application's state + ECP responsiveness and
 # dumps kernel stacks if it wedges (see hbmon.sh).  Exits after 4 minutes.
 if [ -f "$DATA/hbmon.sh" ]; then
-    if [ -f "$RUN/hb.pid" ]; then
-        old=$("$BB" cat "$RUN/hb.pid" 2>/dev/null)
-        [ -n "$old" ] && "$BB" kill "$old" 2>/dev/null
-    fi
+    kill_pidfile "$RUN/hb.pid" hbmon.sh
     "$BB" chroot "$REAL" /bin/busybox setsid /bin/busybox sh /nvram/appstore/hbmon.sh \
         >/dev/null 2>&1 </dev/null &
     echo $! > "$RUN/hb.pid" 2>/dev/null
@@ -82,11 +159,10 @@ if [ ! -c /dev/null ]; then
     "$BB" chmod 666 /dev/null 2>/dev/null
 fi
 
-# Persist our static busybox in /nvram (noexec: source only, never run there).
-if [ -x "$BB" ] && [ "$BB" != "$DATA/bin/busybox" ]; then
-    "$BB" cp -f "$BB" "$DATA/bin/busybox" || { echo "!! could not persist busybox"; exit 1; }
-fi
-"$BB" chmod 755 "$DATA/bin/busybox" "$DATA/store.sh" "$DATA/www/cgi-bin/api" 2>/dev/null
+# The static busybox is no longer persisted in /nvram (1.8 MB): the chain
+# always supplies /tmp/own/busybox and it is copied to the runtime below.
+"$BB" rm -f "$DATA/bin/busybox" 2>/dev/null
+"$BB" chmod 755 "$DATA/store.sh" "$DATA/www/cgi-bin/api" 2>/dev/null
 
 if [ ! -s "$DATA/token" ]; then
     if [ -r "$REAL/dev/urandom" ]; then
@@ -108,7 +184,7 @@ if [ -f "$RT/run/httpd.pid" ]; then
 fi
 "$BB" rm -rf "$RT"
 "$BB" mkdir -p "$RT/bin" "$RT/run"
-"$BB" cp -f "$DATA/bin/busybox" "$RT/bin/busybox"
+"$BB" cp -f "$BB" "$RT/bin/busybox" || { echo "!! busybox copy failed"; exit 1; }
 "$BB" cp -f "$DATA/store.sh" "$RT/store.sh"
 [ -f "$DATA/slotwatch.sh" ] && "$BB" cp -f "$DATA/slotwatch.sh" "$RT/slotwatch.sh"
 [ -f "$DATA/appwatch.sh" ] && "$BB" cp -f "$DATA/appwatch.sh" "$RT/appwatch.sh"
@@ -123,8 +199,7 @@ step "store restarted"
 
 # Slot watcher: restores donor channel packages after temporary launches.
 if [ -f "$RT/slotwatch.sh" ]; then
-    old=$("$BB" cat "$RT/run/slotwatch.pid" 2>/dev/null)
-    [ -n "$old" ] && "$BB" kill "$old" 2>/dev/null
+    kill_pidfile "$DATA/run/slotwatch.pid" slotwatch.sh
     "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
         /tmp/appstore/bin/busybox sh /tmp/appstore/slotwatch.sh \
         >/dev/null 2>&1 < /dev/null &
@@ -133,8 +208,7 @@ fi
 # App watcher: follows the foreground app over ECP and snapshots the
 # persistent registry when a devlib app closes (read-only).
 if [ -f "$RT/appwatch.sh" ]; then
-    old=$("$BB" cat "$RT/run/appwatch.pid" 2>/dev/null)
-    [ -n "$old" ] && "$BB" kill "$old" 2>/dev/null
+    kill_pidfile "$DATA/run/appwatch.pid" appwatch.sh
     "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
         /tmp/appstore/bin/busybox sh /tmp/appstore/appwatch.sh \
         >/dev/null 2>&1 < /dev/null &

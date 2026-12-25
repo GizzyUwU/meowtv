@@ -21,7 +21,7 @@ sub main()
     else
         save(base, app)
     end if
-    wait(2000, CreateObject("roMessagePort"))
+    wait(300, CreateObject("roMessagePort"))
 end sub
 
 function httpGet(url as String) as String
@@ -51,36 +51,37 @@ sub save(base as String, app as String)
 end sub
 
 sub clear(base as String, app as String)
-    snap = ParseJson(httpGet(base + "/helper_snapshot?app=" + app))
-    if snap = invalid then return
-    if not snap.DoesExist("sections") then return
-    sections = snap.sections
-    for each sec in sections.Keys()
-        rs = CreateObject("roRegistrySection", sec)
-        for each k in sections[sec].Keys()
-            rs.Delete(k)
-        end for
-        rs.Flush()
+    ' Wipe the whole devlib registry.  The store manages devlib as a
+    ' single-app slot, so the live registry holds the data of the app that
+    ' was installed there; a per-app snapshot may not exist (first run,
+    ' deleted data, reghelper missing earlier).
+    reg = CreateObject("roRegistry")
+    for each sec in reg.GetSectionList()
+        reg.Delete(sec)
     end for
-    httpPost(base + "/helper_report?name=" + app + "_cleared", "{}")
+    reg.Flush()
+    httpGet(base + "/helper_report?name=" + app + "_cleared")
 end sub
 
 sub restore(base as String, app as String)
-    snap = ParseJson(httpGet(base + "/helper_snapshot?app=" + app))
-    if snap = invalid then return
-    if not snap.DoesExist("sections") then return
-    sections = snap.sections
-    for each sec in sections.Keys()
-        rs = CreateObject("roRegistrySection", sec)
-        wanted = sections[sec]
-        ' drop keys this app added after the snapshot
-        for each k in rs.GetKeyList()
-            if not wanted.DoesExist(k) then rs.Delete(k)
-        end for
-        for each k in wanted.Keys()
-            rs.Write(k, wanted[k])
-        end for
-        rs.Flush()
+    ' Always start from an empty registry: the target app must never see the
+    ' previous app's data, even when it has no snapshot yet.
+    reg = CreateObject("roRegistry")
+    for each sec in reg.GetSectionList()
+        reg.Delete(sec)
     end for
-    httpPost(base + "/helper_report?name=" + app + "_restored", "{}")
+    reg.Flush()
+    snap = ParseJson(httpGet(base + "/helper_snapshot?app=" + app))
+    if snap <> invalid and snap.DoesExist("sections")
+        sections = snap.sections
+        for each sec in sections.Keys()
+            rs = CreateObject("roRegistrySection", sec)
+            wanted = sections[sec]
+            for each k in wanted.Keys()
+                rs.Write(k, wanted[k])
+            end for
+            rs.Flush()
+        end for
+    end if
+    httpGet(base + "/helper_report?name=" + app + "_restored")
 end sub

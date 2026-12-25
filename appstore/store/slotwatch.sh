@@ -16,8 +16,10 @@ ECP=http://127.0.0.1:8060
 [ -f "$AC/store.conf" ] && . "$AC/store.conf"
 SLOTS=${SLOTS:-}
 
-"$BB" mkdir -p "$RT/run"
-echo $$ > "$RT/run/slotwatch.pid"
+"$BB" mkdir -p "$RT/run" "$AC/run"
+# pidfile in /nvram so setup.sh can stop the previous instance (the runtime
+# /tmp/appstore is wiped on every root cycle).
+echo $$ > "$AC/run/slotwatch.pid"
 
 active() {
     "$BB" wget -q -O - "$ECP/query/active-app" 2>/dev/null |

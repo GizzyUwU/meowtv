@@ -11,7 +11,7 @@ with `chroot /proc/1/root`, so the daemon sees `/nvram`, `/tmp` and `/www` as
 normal root-namespace paths:
 
     /nvram/appstore/          persistent (noexec, survives reboot)
-      bin/busybox             master copy of the static busybox
+      bin/                    nopoly.so, runpi2 (devweb helpers; no busybox copy)
       library/*.zip           uploaded packages (survives reboots)
       icons/                  cached channel posters (extracted on demand)
       pin                     last PIN shown by the TV channel (web unlock)
@@ -20,21 +20,30 @@ normal root-namespace paths:
       www/style.css
       www/cgi-bin/api         JSON API source (busybox httpd CGI)
       token                   shared secret for the API
-      pin                     last PIN shown by the TV channel
       store.conf              PORT=18080, MAX_UPLOAD=..., SLOTS=... (optional)
       devlib.name             library app installed in the devlib slot
       slots/<id>.name         donor slot -> library app assignment
       backup/<id>.orig.zip    donor package saved before a slot is borrowed
       store.sh                start/stop/status source
       setup.sh                materialize /tmp/appstore and start
+      kmsglog.sh              bounded kernel-log capture (512 KB cap, 5 min)
+      run/                    logs: kmsg.log (+.1), hb.log, hang.log, steps.log,
+                              install.log, appwatch.log (capped), *.prev.log
 
     /tmp/appstore/            runtime in real root's tmpfs (exec, recreated
                               each root cycle, wiped on reboot)
-      bin/busybox             copied from /nvram/appstore/bin/busybox
+      bin/busybox             copied from the chain's /tmp/own/busybox
       www/...                 copied from /nvram/appstore/www
       store.sh                copied from /nvram/appstore/store.sh
       run/httpd.pid
       run/httpd.log
+
+The static busybox is no longer persisted in /nvram (saves 1.8 MB): the root
+chain always supplies `/tmp/own/busybox`, which `setup.sh` copies into the
+runtime `/tmp/appstore/bin/busybox`.  `setup.sh` also prunes orphaned store
+artifacts on every run (icons/data snapshots for packages no longer in the
+library, donor backups for slots no longer assigned) and, when /nvram is
+below 16 MB free, drops caches/logs before continuing.
 
 Downloaded packages, `token` and `store.conf` always live in `/nvram/appstore`
 and are never copied to /tmp.
@@ -42,7 +51,7 @@ and are never copied to /tmp.
 ## API (calls need `t=<token-or-TV-PIN>`)
 
     GET  /cgi-bin/api/apps?t=...
-    GET  /cgi-bin/api/status?t=...
+    GET  /cgi-bin/api/status?t=...                  (includes store_version)
     GET  /cgi-bin/api/icon?name=<pkg>.zip&t=...     (channel poster, cached)
     POST /cgi-bin/api/upload?name=<pkg>.zip&t=...   (raw zip body)
     POST /cgi-bin/api/install?name=<pkg>.zip&t=...  (optional &launch=0|1)
@@ -50,7 +59,14 @@ and are never copied to /tmp.
     POST /cgi-bin/api/launch_lib?t=...
     POST /cgi-bin/api/launch?t=...
     POST /cgi-bin/api/home?t=...
-    POST /cgi-bin/api/delete?name=<pkg>.zip&t=...
+    POST /cgi-bin/api/delete?name=<pkg>.zip&t=...   (removes package + snapshot;
+                                                    uninstalls devlib if installed)
+    POST /cgi-bin/api/selfupdate?t=...              (raw zip: store bundle or
+                                                    store channel; updates itself)
+    GET  /cgi-bin/api/switch_app?name=<pkg>&t=...   (detached; poll switch_status)
+    GET  /cgi-bin/api/delete_data?name=<pkg>&t=...  (detached; clears saved data)
+    GET  /cgi-bin/api/switch_status?t=...           (switchapp.sh progress)
+    GET  /cgi-bin/api/launch_channel?id=<appid>&t=...  (ECP launch any channel id)
     GET  /cgi-bin/api/uilog?t=...                   (TV channel debug log)
     GET  /cgi-bin/api/slots?t=...                   (configured donor slots)
     POST /cgi-bin/api/slot_install?name=<pkg>&slot=<id>&t=...  (&launch=0)
@@ -67,7 +83,37 @@ the TV channel displays on each launch:
 `apps` reports per package `title`, `size`, `active` (the package currently
 installed in the single Roku sideload slot) and `icon` (an extracted poster is
 cached in `/nvram/appstore/icons`). `status` adds `active_title` and
-`active_package`, read from ECP plus `/nvram/incoming/dev.zip.metadata.json`.
+`active_package`, read from ECP plus `/nvram/incoming/dev.zip.metadata.json`,
+and `store_version` (bumped when the web UI/API changes).
+
+### Delete
+
+`delete` removes the library package, its icon and its saved data snapshot
+(`data/<pkg>/registry.json`). If the package is the one installed in the
+`devlib` slot, it also closes it (ECP Home if foreground) and uninstalls the
+slot with `plugin_install` `mysubmit=DeleteLib`, then clears `devlib.name`.
+The active dev-slot package (the store channel itself) is refused: update it
+with `selfupdate` instead. Any donor slot using the package is released
+first. The web UI hides Delete on the active package and confirms that an
+installed app is uninstalled from the TV.
+
+### Self-update
+
+`selfupdate` takes a raw zip POST body and detects what it is:
+
+- **store bundle** (`store.zip` from `appstore/deploy.sh`, containing
+  `store.sh` + `www/cgi-bin/api` + `www/index.html`): unpacks it and installs
+  every file atomically over `/nvram/appstore` and the `/tmp/appstore`
+  runtime (persistent state dirs are not in the bundle and stay untouched),
+  then restarts the store daemon after the response. The web UI reloads to
+  pick up the new UI; `status.store_version` reports the new version.
+- **store channel** (`gizzy-store.zip` from `appstore/selector.sh`, manifest
+  `title=Gizzy Store`): replaces `library/gizzy-store.zip` and installs it
+  into the dev slot with `plugin_install` `Install` (the running store
+  channel closes and the new build is installed).
+
+The normal `upload` action rejects store bundles and points at Update store.
+In the web UI both cases are handled by the **Update store** section.
 
 Because Roku keeps one sideloaded channel (`dev`), the store is a library with
 quick switching: installing a package replaces the running dev channel, and
@@ -134,10 +180,17 @@ shares that plugin's registry namespace, it can enumerate and rewrite the
 data of whatever app was installed there using the official `roRegistry`
 API - no filesystem surgery.
 
-- `/cgi-bin/api/helper_job_set?mode=save|restore&app=<pkg>` queues a job.
+The built package ships inside the store bundle at `store/tools/reghelper.zip`
+(rebuilt with `appstore/reghelper.sh`), so it stays available even when the
+user removes apps from the library. `switchapp.sh` installs it straight into
+`devlib` through the loopback-only `/cgi-bin/api/helper_install` action.
+
+- `/cgi-bin/api/helper_job_set?mode=save|restore|clear&app=<pkg>` queues a job.
 - The helper reads it from `/cgi-bin/api/helper_job`, then posts the registry
   dump to `/cgi-bin/api/helper_report` (save) or fetches a snapshot from
   `/cgi-bin/api/helper_snapshot` and writes it back (restore).
+- `clear` wipes every section of the devlib registry (the slot is managed as
+  single-app), so it works even when no per-app snapshot exists.
 - Snapshots are JSON in `/nvram/appstore/data/<pkg>/registry.json`.
 - `appwatch.sh` follows the foreground app over ECP and tars `/nvram/reg` +
   `plugin_persist` into the same data dir when a devlib app closes (read-only
@@ -148,12 +201,36 @@ API - no filesystem surgery.
 ### Switching and clearing from the UI
 
 - `switch_app?name=<pkg>` runs `switchapp.sh`: it saves the current devlib
-  registry, restores the target's snapshot (if one exists), then installs and
-  launches the target. `switch_status` reports progress.
-- `delete_data?name=<pkg>` runs the same script in delete mode: the helper
-  removes the app's saved registry keys, then the snapshot is dropped.
+  registry, then always restores the target before installing and launching
+  it. `restore` wipes every section of the devlib registry first and writes
+  the target's snapshot (or leaves it empty when the target has none), so an
+  app never sees another app's registry data. If the save or restore helper
+  fails, the switch aborts without launching the target (`save_failed` /
+  `restore_failed` in `switch_status`). `switch_status` reports progress.
+- The raw `install` action only accepts the store channel (`title=Gizzy
+  Store`); library apps must use `switch_app` so they run in `devlib` with
+  isolated data. The web UI's Open button calls `switch_app`, and Launch calls
+  `launch_lib` for the installed app.
+- `delete_data?name=<pkg>` runs the same script in delete mode: when the app
+  is the one installed in `devlib` (`devlib.name`), the helper wipes the
+  devlib registry and the snapshot is dropped. The helper briefly runs in
+  `devlib`, so `switchapp.sh` relaunches the store channel afterwards if it
+  was foreground. Apps not installed in `devlib` only lose their snapshot.
+  The helper must go through `roRegistry`: deleting `/nvram/reg/<devid>.*`
+  from the root shell does not clear the registry service's in-memory copy,
+  which rewrites the old data when the app next launches.
+  `helper_install` leaves `/tmp/appstore/run/helper.installed` so the
+  save+restore pair of one switch only installs the helper once; `install_lib`
+  clears it when an app replaces the helper.
 - In the TV channel, **OK** opens the selected app through `switch_app`, and
-  the **info** key opens "OK: delete saved data / Back: cancel".
+  the **info** key opens the delete menu: `OK` deletes the app (`delete`),
+  `Left`/`Right` toggles to delete saved data only (`delete_data`), `Back`
+  cancels.
+- The channel calls the API with GET (not POST): `roUrlTransfer.PostFromString`
+  against busybox httpd did not return reliably and stalled the main thread.
+  Only `upload`/`selfupdate` require POST; every action works over GET.
+- `delete_data` returns `{"ok":true,"started":"delete <pkg>"}`; the channel
+  parses it and polls `switch_status` for `deleted` before refreshing.
 
 Storage: `status`/`apps` report free space; new uploads/installs are refused
 below `MIN_FREE` (default 20 MB, override in `store.conf`).
