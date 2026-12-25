@@ -105,13 +105,58 @@ fi
 # The dev channel is pruned at boot, so reinstall the TV store channel after
 # every root cycle (it lives in the library).  launch=0: installing must not
 # steal the foreground, otherwise it kills the app session that holds root.
-if [ -f "$DATA/library/gizzy-store.zip" ]; then
-    if ! "$BB" wget -q -O - "http://127.0.0.1:8060/query/apps" 2>/dev/null |
-        "$BB" grep -q 'id="dev"'; then
-        "$BB" wget -q -O - --post-data="" \
-            "http://127.0.0.1:18080/cgi-bin/api/install?name=gizzy-store.zip&launch=0" \
-            >/dev/null 2>&1
-        echo "== store UI channel installed (not launched)"
+# The live path needs the dev web server on :80 (mongoose in a chroot with
+# plugin_install + nopoly.so); devweb.sh starts it.  /query/apps never lists
+# the dev slot (that list is the plugin registry intersected with catalog
+# data), so verify against the mounted package and dev.status instead.
+pkg=$DATA/library/gizzy-store.zip
+dev_mounted() {
+    for m in "$REAL"/tmp/plugin/*/pkg:/manifest; do
+        [ -f "$m" ] || continue
+        "$BB" grep -q '^title=Gizzy Store' "$m" 2>/dev/null && return 0
+    done
+    return 1
+}
+if [ -f "$pkg" ] && ! dev_mounted; then
+    # 1) dev web server on :80 (rebuilt every root cycle; /tmp is tmpfs).
+    #    Always run it: Application's own mongoose (started when the dev
+    #    installer is enabled) runs in the stock /www chroot without the
+    #    nopoly preload, so plugin_install asserts/dies there (mongoose 577).
+    #    devweb.sh kills any existing mongoose by PID and binds :80 itself.
+    "$BB" cp -f "$DATA/devweb.sh" "$REAL/tmp/devweb.sh" 2>/dev/null
+    "$BB" cp -f "$DATA/bin/runpi2" "$REAL/tmp/runpi2" 2>/dev/null
+    "$BB" cp -f "$DATA/bin/nopoly.so" "$REAL/tmp/nopoly.so" 2>/dev/null
+    "$BB" chmod 755 "$REAL/tmp/devweb.sh" "$REAL/tmp/runpi2" "$REAL/tmp/nopoly.so" 2>/dev/null
+    "$BB" chroot "$REAL" /tmp/appstore/bin/busybox sh /tmp/devweb.sh
+    # 2) install through the loopback store API from a DETACHED real-root
+    #    helper: installing the dev package makes Application consume
+    #    /nvram/incoming/dev.zip, which can close the foreground app and tear
+    #    down this root shell's sandbox (/tmp/own).  The helper keeps
+    #    retrying (first POST can 577) and verifying dev.status + the mount
+    #    after the sandbox is gone.  Log: $DATA/run/install.log
+    "$BB" cp -f "$DATA/install_store.sh" "$RT/install_store.sh" 2>/dev/null
+    "$BB" chmod 755 "$RT/install_store.sh" 2>/dev/null
+    "$BB" rm -f "$DATA/run/install.log" 2>/dev/null
+    "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
+        /tmp/appstore/bin/busybox sh /tmp/appstore/install_store.sh \
+        >/dev/null 2>&1 < /dev/null &
+    ilog=$DATA/run/install.log
+    n=0
+    while [ "$n" -lt 30 ]; do
+        if [ -f "$ilog" ] && "$BB" grep -qE '^(== |!! )' "$ilog" 2>/dev/null; then
+            break
+        fi
+        "$BB" sleep 1
+        n=$((n + 1))
+    done
+    if [ -f "$ilog" ]; then
+        "$BB" cat "$ilog"
+    elif [ ! -x "$BB" ]; then
+        # The app session closed (installing dev.zip can do that) and took
+        # this sandbox with it; the detached helper keeps going in real root.
+        echo "== install helper detached (root sandbox closed; see /nvram/appstore/run/install.log)"
+    else
+        echo "!! install helper produced no log"
     fi
 fi
 
@@ -124,5 +169,16 @@ if [ "${AUDIT_NVRAM_HOOKS:-1}" = 1 ]; then
 fi
 
 PORT=$("$BB" sed -n 's/^PORT=//p' "$DATA/store.conf" | "$BB" head -1)
-echo "== store UI: http://<device-ip>:${PORT:-18080}/  token: $("$BB" cat "$DATA/token")"
+# Print the URL with the device's real address: the interface holding the
+# default route first, else any non-loopback address.
+DEVIP=""
+for d in $("$BB" awk '$2=="00000000"{print $1}' /proc/net/route 2>/dev/null); do
+    DEVIP=$("$BB" ifconfig "$d" 2>/dev/null |
+        "$BB" sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | "$BB" head -1)
+    [ -n "$DEVIP" ] && break
+done
+[ -n "$DEVIP" ] || DEVIP=$("$BB" ifconfig 2>/dev/null |
+    "$BB" sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' |
+    "$BB" grep -v '^127\.' | "$BB" head -1)
+echo "== store UI: http://${DEVIP:-<device-ip-unavailable>}:${PORT:-18080}/  token: $("$BB" cat "$DATA/token")"
 echo "=== RECON-DONE"
