@@ -96,7 +96,7 @@ after boot, `5e000e5`/`fe8695a` registry snapshots, `dce5229` update block,
 3. Adding real plugin ids needs a DB edit plus an Application restart (which
    reboots); files-only addition returns 404.
 
-## 2026-12-23 session (latest - supersedes the device state above)
+## 2026-12-23 session
 
 ### Where things stand
 
@@ -164,3 +164,519 @@ after boot, `5e000e5`/`fe8695a` registry snapshots, `dce5229` update block,
 - `setup.sh` - new `dns` / `dns-stop` subcommands; `start` keeps an already
   running DNS instead of restarting it.
 - `README.md`, `NOTES.md` - docs.
+
+## 2026-12-24 session (latest - supersedes the device state above)
+
+### What was done
+
+- Root obtained via the chain twice (relaunch 581836, `PocConsole.runAll()`
+  over the dev bridge `POST /__cmd`). Only the DNS hijack needed sudo; the
+  root listener runs fine unprivileged (`root_patch.py` in the background).
+- The boot-hook audit (old next step 1) is DONE - read NOTES.md
+  "2026-12-24 session". Answer: every hook that executes or sources anything
+  from `/nvram` at boot is gated on the bootloader cmdline `dev=1`. There is
+  no ungated /nvram hook in `/etc/init.d`, `/etc/autostart`, `/bin`,
+  `/usr/sbin`. The staged hook stays inert; do not spend more time looking
+  for shell-script hooks.
+- NEW: the root shell lands in the webkit sandbox (chroot + pidns), and the
+  old `/proc/1/root` recipe does not apply there. Workaround documented:
+  with full caps, `mknod` the backing devices and mount them directly -
+  `/nvram` is now READ-WRITE accessible from any root session without the
+  store daemon (mtdblock3 = major 31 minor 3, yaffs2).
+- The real rootfs (dm-250 `auth_root`, 44 MB squashfs) cannot be mounted
+  again (EBUSY) but reads fine with dd; it was dumped and transferred to the
+  PC: `~/backups/poc-20261224-rootfs/` (`auth_root.img`, md5
+  `1dee59ff4d8b2908af97a9160e6df94d`, plus the 7z-extracted `rt-root/` tree).
+- The rootfs was audited and boot pipeline mapped offline: rcS -> S?? scripts;
+  ZipMountServer (started from autostart, NO dev gate) is the boot-time plugin
+  consumer; package validation symbols live in `lib/libUILib.so`
+  (`IsDevPluginAllowed`, `Roku::RPak::calcMAC`, `/unloaded_with_mac.txt`).
+  Also: `/nvram/incoming` is bind-mounted at `/www/incoming` and served by the
+  device's own mongoose on :80.
+- BREAKTHROUGH: the `unloaded_with_mac.txt` MAC is fully forgeable offline.
+  MAC = `SHA256(K ‖ SHA256(K ‖ msg))` with the shm RPak key
+  `<redacted-hmac-key>`; msg = plugin id right-aligned in 32
+  `'0'` chars + the mac-file body. Verified against 9 device file pairs.
+  Full recipe, addresses and caveats: NOTES.md "The unloaded_with_mac.txt
+  MAC is fully forgeable (2026-12-24)". Script: `.amp/in/calc_mac.py`.
+  The 2026-12-23 claim that the MAC "cannot be computed from the package
+  alone" is superseded. The MAC only binds `channelVersionType` + `devid` to
+  this device; whether the package zip itself is verified at boot mount
+  (`config_hash`/`pkg_checksum256` in `ZipMountServer`'s mount path) is still
+  open and is now the main analysis target.
+- PARTIAL answer to the zip question (NOTES.md "PluginMounter checksum check
+  at mount"): the mount flow DOES compare the package's TLV
+  `pkg_checksum256`/`pkg_checksum` against the `checksum=` line in
+  `unloaded.txt` and rejects on mismatch - but both sides are writable
+  (TLV patch + forged unloaded state), so this is not a blocker by itself.
+  The remaining open question is the `sourceDigest` JWT check for
+  bytecode/SDK2 packages (mount-time or sync-time only).
+
+### Where things stand on device (this boot)
+
+- Root shell on netshd :2325 alive with the app session (581836 running).
+  Store daemon on :18080 is DOWN this boot (nobody ran deploy/patchonly yet).
+- `/nvram/plugins` still holds the library (151908, 173735, 11703, ...);
+  581836.zip still stock; `/nvram/autostart` hook staged but inert.
+- `devlib` still holds the gated build (`/nvram/incoming/devlib.zip`).
+
+### Next steps
+
+1. Static analysis of the boot-time package validation (offline, rootfs tree
+   in `~/backups/poc-20261224-rootfs/rt-root/`). DONE so far: the
+   unloaded-MAC is forgeable and the mount flow's checksum compare (package
+   TLV vs `unloaded.txt` `checksum=`) is understood - see the two new
+   NOTES.md sections. REMAINING: does the `sourceDigest` JWT check for
+   bytecode/SDK2 packages run at local mount or only at store sync
+   (PluginMounter `0x4126d13c` + helper `0x412a0a2c`), and what
+   `IsDevPluginAllowed` gates. Goal: determine whether a modified 581836
+   package can boot. The RE tooling is ready in `.amp/in/` (dfunc/picfind,
+   usage notes in NOTES.md) - use it, not r2 `aaa`.
+1b. RESOLVED 02:40: the "swap verified but stock UI" mystery was a stale
+   loop binding (see NOTES.md "Stale loop binding"): /dev/loop13 held an
+   old unlinked inode, so path md5 checks proved nothing about the mount.
+   force-keep-list DOES stop the launch-time re-download. A reboot forces
+   the fresh bind. After the next reboot: verify the freshly mounted
+   main.brs is the hook (md5 `d03997eb...`), i.e. the beacon + drop shell
+   fire from the channel launch alone with no manual swap.
+1c. UPDATE 03:00: force-keep-list does NOT survive reboot and did not stop
+   the 02:37 re-download. New plan: `fw.plugins.syncall.always-fail=true`
+   (runtime override, re-set each boot until proven otherwise) + gated zip +
+   desc6 cache re-staged via the rootcmd POST-body trick (NOTES.md). Next
+   test: cold boot (DNS dead for the strict proof), ECP launch, expect the
+   hook's drop shell on :4466 with zero DNS. If always-fail does not cover
+   the boot sync, next candidates: cpi NVRAM_SPACE persistent_plugin_ids,
+   fw.ui.prevent-sync-delete, or blocking the catalog from main ns.
+2. If validation is beatable (or bypassable with a root-session assist at
+   boot-adjacent time), replace 581836 with the gated build (backup at
+   `/nvram/poc-backup/581836.tar`), regenerate the unloaded metadata with
+   `calc_mac.py` if the mount path reads it, and forge whatever identity
+   state the boot path checks: that gives boot persistence without touching
+   the bootloader - the local-page branch then needs no PC.
+3. If not, the only remaining root-persistence path is the boot cmdline
+   `dev=1` hook (brick risk) - requires explicit user consent.
+4. Cheap confirmation worth one reboot cycle: after the next reboot, re-dump
+   the shm key (`/tmp/own/shmdump`) and verify it is still
+   `<redacted-hmac-key>` - that settles boot-stability of the
+   forged MACs (expected: stable, since CreateRPakHMACKey derives it from
+   constants + the device.dib-rooted AES root key).
+5. Optionally: use `/www/incoming` (device-local HTTP) as a PC-independent
+   delivery path for the exploit page, so a rooted session can be re-established
+   with the PC doing only DNS.
+
+## 2026-12-24 addendum (~03:30): dev=1 question answered
+
+User asked whether `dev=1` can be set. Answer: not without bootloader
+surgery. Full write-up in NOTES.md "dev=1 deep dive". Key points:
+
+- MBoot composes bootargs from `${rokudevmode}`; there is NO persistent
+  U-Boot env on flash (full 256MB NAND scanned; both firmware copies hold
+  only the compiled-in default env; RW(mtd3)=/nvram yaffs2 encrypted,
+  LLAT/ID erased, PC=149-byte encrypted PersistentConfig).
+- MBoot sets `dev=1` itself, likely from the signed-firmware certificate
+  (debug vs application) - MBoot is fully PIC, decision code not yet pinned.
+- `pcedit` (official PC partition editor) works via rootcmd: backup taken
+  (`/nvram/tmp/pc.bak`, local `.amp/in/dev1-flash/pc.bak`); arbitrary keys
+  CAN be added, but the key that gates rokudevmode (if any) is unknown.
+- Runtime /proc/cmdline spoof is useless: all dev=1 consumers run at boot.
+- Recommendation: skip dev=1. Build the self-contained chain instead: replace
+  the drop blob's reverse-connect-to-PC (<pc-ip>:4466) with a local
+  flow - copy busybox from persistent /nvram/appstore to /tmp/own and exec
+  the payload script (patchonly equivalent) on-device. Then every
+  boot+channel-launch re-roots with zero PC and zero DNS. Requires: new
+  static-ARM drop ELF (clang cross toolchain proven), updated page, one
+  re-plant into the webview cache.
+- Raw dumps from this investigation: `.amp/in/dev1-flash/` (mtd0 Boot 1.5MB,
+  mtd4 LLAT, mtd5 PC, mtd6 ID, mtd1-head 67MB Active, mtd3-head 132MB RW,
+  mtd7-head 154MB, default-env extracts). PC workdir dumps live in
+  /tmp/roku-poc (mboot-region.bin etc.).
+
+## 2026-12-24 addendum 2 (~03:40): MBoot patching ruled out
+
+User asked whether MBoot itself could be patched since we have root. Answer:
+no. mtd0 layout fully mapped (see NOTES.md "MBoot patch feasibility"): CIS/PARM
+(dup, PARM encrypted), LDR0 x2 (plaintext 40KB AArch64 first stage), BIN0 x2
+(encrypted 256KB = the LIVE MBoot, 684KB unpacked per header). LDR0
+authenticates BIN0 against OTP/efuse ("app auth failed", "bump dynasty in
+otp" - anti-rollback). The plaintext MBoot inside the Active partition is a
+signed update payload (imgARMcC 256B headers: SHA-1 + 128-byte signature).
+Conclusion: hardware secure boot is intact on this unit; Linux root does not
+reach the bootloader. The self-contained webview-cache chain remains the
+persistence path. Full mtd0 dump + notes in .amp/in/dev1-flash/.
+
+## 2026-12-24 addendum 3 (~12:30): webview-cache theory dead; gated package is the path
+
+Corrections and state (details in NOTES.md, sections "Webview cache
+persistence debunked" and "Package validation rule learned from the 03:55
+breakage"):
+
+- The W7 "webview cache restores the console page across reboots" conclusion
+  is WRONG: every launch fetches /tap/sounds fresh; the seq continuation was
+  the page adopting the server counter via /__cmd?top=1. There is NO
+  persistent webview HTTP cache (webhost has no cache fds; cachefs
+  persist-dirs don't exist). The DNS hijack is needed for every stock-package
+  page load. On-device persistence must come from the gated package.
+- Local webview stores found: localStorage backs to
+  /nvram/plugin_locale_storage/<devid>/...localstorage, cookies to
+  /nvram/plugin_cookies/<devid>/, persist: to the ext2
+  /nvram/plugin_persist/<devid> image (all served by ZipMountServer, all
+  persistent).
+- Validation rule: mount validation compares package TLV checksums to
+  unloaded.txt's checksum line, which holds pkg_checksum256 (stock
+  0d481419...), NOT the zip file sha256. Gated builds keep the stock TLV
+  checksum, so unloaded.txt must stay untouched when swapping zips. Editing
+  it caused the "could not be reinstalled from network" loop (fixed by
+  restoring zip/unloaded/desc_cache/flag; channel verified healthy).
+- RPak HMAC key boot-stable (offline MAC verify MATCH post-reboot).
+- Recovery path when 581836 is broken: launch iPlayer (11703) -> hijack
+  serves the console page at /tap/iplayer -> chain re-roots.
+- /nvram/incoming/dev.zip + devlib.zip are re-processed by ZipMountServer at
+  every boot WITHOUT dev=1 (fds open post-boot, metadata rewritten at boot).
+  Dev slots aren't catalog-synced but can't run webkit apps.
+
+Current device state (12:30): stock 581836 restored and healthy; root alive
+via rootcmd :18080 (re-established twice today via iPlayer + hijack chain).
+persist:/poc_local REMOVED (disarmed). desc_cache restored from .orig.
+
+Next step (the corrected gated test): stage gated5 zip + arm poc_local
+(printf 1, no newline) + leave unloaded.txt and desc_cache ALONE -> reboot ->
+launch 581836 once -> success marker is NO /tap/sounds fetch plus the local
+page's beacons; failure mode is the hijack page again (fallback intact, then
+inspect what reverted the zip via the chain).
+
+## Addendum 4 (2026-12-24 ~12:05) - decisive gated test in flight
+
+Root cause of the failed re-roots found and fixed: mali_tbl_5566.elf had the OLD PC IP
+baked at 0x1308/0x130c (see NOTES "Root chain fix"). dnslog.py now uses DoH over 443
+so the hijack can stay on while everything else keeps internet.
+
+STAGED (all verified via rootcmd before the 12:00:50 reboot):
+- /nvram/plugins/581836.zip = gated5 (sha cde9dc42..., md5 545055fe)
+- /nvram/desc_cache.json.gz = desc6.gz (md5 acb2945c), record id 581836 sha cde9dc42
+  + sz 1146880 - exactly the installed zip, so the sync's desc-hash-vs-plugin-hash
+  check should pass and keep the gated zip
+- unloaded.txt UNTOUCHED (checksum 0d481419, channelSize 1146880)
+- persist:/poc_local armed (reads "1")
+- fw.plugins.syncall.always-fail=1 set via ConfigService -so and read back
+
+This reboot answers three questions at once:
+1. does always-fail survive a reboot (-lo after boot), i.e. is the W7 "wiped at
+   reboot" observation wrong or key-specific;
+2. does the boot sync keep the gated zip (sha check post-boot);
+3. does the channel load the LOCAL page (expect: NO /tap/sounds fetch in site.log,
+   /pocbeacon beacon arrives instead) - i.e. re-rooting without the DNS hijack.
+
+If the zip survives: the win condition is met - after any reboot, launching BBC
+Sounds serves the console page from the device itself (pkg:/html/poc.html via the
+persist flag), and the exploit chain re-roots without any external server. If the
+zip is reverted, check always-fail first; if it did not persist, the desc-cache match
+alone must hold (re-staged identical), and the next lever is nvramonly-list +
+always-fail re-set after each boot via the (now reliable) root chain.
+
+## Addendum 5 (2026-12-24 ~12:30) - freeze attempts and what survived
+
+See NOTES "Gated-package freeze: empirical results". Summary: record matching does
+not stop the boot sync; perms do not stop it (sync runs as root; yaffs2 has no
+immutable bit); always-fail=1 DOES stop it but -so overrides die at reboot;
+linkdbedit writes to system.conf.persist.db persist in the file but are not adopted
+at boot (MigrationChecksum suspected gate).
+
+Device state now: stock zip (boot sync reverted again), poc_local STILL armed,
+persist db contains always-fail=1 + PersistentPluginIds incl. 581836 (not adopted),
+rootcmd :18080 up (re-rooted 3x today with the patched mtbl; chain is reliable).
+desc7.gz (cv matched to live catalog) on the PC at /tmp/inspect/desc7.gz.
+
+Next: the MigrationChecksum RE (subagent TU-035KF2kRi9UGXkJyugwLyV, notes will land
+in /tmp/mig-re/notes.md). If cracked: recompute checksum after linkdbedit edits ->
+reboot -> -lo shows always-fail -> boot sync exits early forever -> stage gated zip
++ poc_local once -> the channel serves the local console page from pkg:/ after any
+reboot and re-rooting needs no DNS hijack at all.
+Fallback if the checksum path fails: find any other boot-time source of overrides;
+or revisit "make the re-download fail" (on-device block) knowing the writer is root.
+
+## 2026-12-24 evening session - state
+
+- IPs: PC <pc-ip>, stick <device-ip> (hotspot <hotspot-ssid>). dnslog.py +
+  site.py + webview server.py + root_patch.py all still running from the 15:02
+  setup; the iPlayer re-root chain works after every reboot (queue runAll to
+  127.0.0.1:3002 BEFORE launching 11703).
+- Developer/Installer=true is SET in /nvram/system.conf.db (persistent). It is
+  NOT enough: verified reboot showed no mongoose/thttpd on :80 - the boot-time
+  dev-installer start is gated elsewhere (likely compiled out on this brand).
+  /bin/thttpd does not exist at all; the S80servers thttpd branch is dead code.
+- Dev-installer surface exists and works when mongoose is started manually
+  (/www/bin/mongoose, mongoose 3.7): digest auth realm "Roku", user rokudev,
+  password rokudev (/nvram/mongoose/.htpasswd). A dev key is already registered
+  in /nvram/incoming (devkey+devid from earlier sessions).
+- Boot-hook leads audited and parked: S20 backdoor_manifest import (config
+  only, setup-drop risk), S21 CPCompiler (reads /tmp, root-to-root), /custom
+  partition (factory PQ/AQ, authenticated, not writable). All written to
+  NOTES.md "Dev installer / mongoose investigation" section.
+- User directive: stop polishing the dev-installer path; persistence must come
+  from somewhere else. Root was re-established twice this session via the chain.
+
+## Session 2026-12-24 evening: RPak forging CRACKED; reboot test staged
+
+Goal unchanged: persistence without DNS hijack. User direction this session:
+"look into partitions and that maybe we can make them writable". That
+question is now answered: NO partition writes needed - the whole PakV 3.0
+package format (incl. the Merkle MAC) is forged offline with the known RPak
+shm key <redacted-hmac-key>. Full format, validator flow, and
+proofs are in NOTES.md ("RPak PakV 3.0 package format: FULLY CRACKED").
+Forger: .amp/in/build_pak.py (round-trips both stock device zips
+byte-identically). On-device authmount -f rpakv3 of the forged gated7
+package SUCCEEDED (first modified package ever to mount) and shows our
+html/poc.html in the mount.
+
+Only missing piece in all previous gated builds was the 32-byte header MAC
+(build_pkg2.py had the tree right). gated7 = gated5 + MAC recompute.
+
+Staged right now on device (<device-ip>, PC <pc-ip>):
+- /nvram/plugins/581836.zip = forged gated7 (valid MAC, our content)
+- /nvram/desc_cache.json.gz = desc9 with sha256/sz matching gated7
+  (desc_cache.json.gz did not exist before; sync had deleted it)
+- poc_local=1 armed in 0883cae7 persist image
+NEXT STEP: reboot the stick, then via exploit chain root + rootcmd check
+(1) /nvram/plugins/581836.zip md5 == b85c8793cbab73c36b1f03b38132297c,
+(2) /nvram/desc_cache.json.gz md5 == cab41ec28c2477e3c37829eb385105c3,
+(3) launch BBC Sounds WITHOUT the DNS hijack (PC dnslog can stay off) and
+see whether the channel loads our page (beacon to http://<pc-ip>/...,
+or /tap/sounds fetch absent). If the zip survives but the launch still hits
+the live catalog, next investigation is the launch-time reinstall trigger
+(libUILib PluginAttributes::getLocation scope table 0x42087aa0 was the last
+lead in W14).
+
+rootcmd operational notes (see NOTES.md): single-quote URLs, use the
+POST-script pattern for anything with ':' or complex args, nc for file
+transfer (PC python sender/receiver scripts in /tmp/send4444.py,
+/tmp/recv4444.py pattern). IP changes when the phone hotspot renumbers -
+update mali_tbl_5566.elf offsets 0x1308/0x130c + config.jsonc pcIp if so
+(see .amp/in patch flow from W12).
+
+## Session 2026-12-24 evening: dynamic IP + drop-port migration (IN PROGRESS)
+
+PC IP is now fully dynamic (see NOTES.md "Dynamic IP"): config pcIp="" = auto
+(SSDP finds the device, UDP-connect trick gives the PC IP). root_patch.py
+patches the mali ELF callback IP in memory each run and writes
+/nvram/tmp/pc_ip on device; patchonly.sh falls back to that file, then to
+resolv.conf. NEW tool: webview/tools/build_pkg.py rebuilds+forges the whole
+gated package from sqbuild/poc.tpl.html for the current network in one
+command (outputs sqbuild/581836-gated.zip + desc-patched.gz).
+
+The phone hotspot started blocking port 4466 after its reboot -> drop
+listener moved to 4467 (config listeners.drop.port; 4467/8443/3000/5000/9000/
+2325/5555/24466 verified open from the device, 4466 silently dropped).
+NEEDS: PC services restarted so the new config/code is live:
+  sudo bash ~/roku-poc/setup.sh restart <device-ip>
+
+Evidence so far: gated7 (staged pre-reboot) SURVIVED the boot sync untouched
+(zip md5 still b85c8793, desc cache deleted by sync, poc_local armed); BBC
+Sounds launches and stays up. Post-reboot the drop shell never hit :4466
+(hotspot block), which is what stalled the next steps.
+
+STAGED on device now (needs re-stage of the 4467 build):
+- /nvram/plugins/581836.zip = gated8 v1 (IP <pc-ip>, drop port 4466 -
+  STALE, built before the port move; md5 5ae1800c)
+- /nvram/desc_cache.json.gz = desc8 matching that zip
+- /nvram/tmp/pc_ip = <pc-ip>; poc_local armed
+NEW build waiting on PC: sqbuild/581836-gated.zip md5 e5e8fdf0 (port 4467)
++ desc-patched.gz md5 f51302c7. After services restart: re-root via chain,
+POST-pull /tmp/pull8.sh pattern (http.server :4444 serving sqbuild) to
+replace the staged zip+desc with the 4467 build, then reboot and verify:
+(1) zip md5 e5e8fdf0 survives boot, (2) BBC Sounds launches our poc page,
+(3) drop shell lands on PC:4467 (root_patch prints session), (4) with the
+hijack OFF the page still runs (package page is self-contained).
+
+rootcmd notes: query string is sh -c WITHOUT url-decode, no spaces (thttpd
+drops); POST-script via ?cat>/tmp/s.sh + ?sh</tmp/s.sh; NEVER kill by
+/proc/*/root/<global path> matching (killed half the system once).
+
+## Session 2026-12-24 ~19:00: wrapper bug fixed, local branch PROVEN, reboot test next
+
+- ROOT CAUSE of all "gated package shows stock UI" results: build_pkg.py never
+  installed main-hooked.brs as source/main.brs. Fixed; rebuilt
+  (sqbuild/581836-gated.zip md5 24119a7d, desc-patched.gz md5 8b8ab87c) and
+  staged on device via rootcmd chunked binary POST (zip+desc verified on
+  /nvram). poc_local still armed (= "1", verified in-session via /persist:).
+- Launch test (hijack ON): Home + launch 581836 -> site.log had NO /tap/sounds
+  and no console fetches; the LOCAL poc.html loaded from the mount and
+  auto-dropped the shell -> ROOT shell on :5566. The on-device persistence
+  mechanism (wrapper -> local page -> exploit) now works.
+- NEXT (needs the user): `sudo kill $(cat /tmp/roku-poc/dns.pid)` (dnslog) to
+  take the hijack down, then reboot the stick. Then: launch 581836 with NO
+  hijack - expect drop shell on :4467 from the local page (root_patch is
+  running with .amp/in/postboot-probe.sh which mknod-mounts mtdblock3 and
+  md5s the zip/desc/pc_ip). Optional mirror check: cp the zip to
+  /nvram/incoming/581836-mirror.zip while rootcmd is up, then after reboot
+  `curl http://<device-ip>/www/incoming/581836-mirror.zip | md5sum`.
+- If the boot sync reverts the zip again (desc mismatch handling), the next
+  lever is the ServiceConfig.json injected flags or re-staging after boot -
+  see NOTES "Gated-package freeze" sections.
+- rootcmd is currently DOWN (store daemon dies across exploit sessions);
+  bring it back with the iPlayer recovery path (launch 11703 -> queue runAll)
+  with root_patch running patchonly.sh when main-namespace staging is needed.
+
+## Session 2026-12-24 ~19:15: HIJACK-FREE PERSISTENCE PROVEN
+
+- Rebooted with dnslog dead: the hooked 581836 package (md5 24119a7d) survived
+  boot, poc_local still "1", and launching BBC Sounds loaded the LOCAL poc.html
+  (no /tap/sounds fetch at all) which auto-dropped the shell -> root. No DNS
+  hijack, no second device needed to re-root.
+- Working end-to-end flow after any reboot (hijack optional, only needed the
+  very first time to plant the package):
+  1. PC: webview/tools/root_patch.py running (listens :4467 drop, :5566 root).
+  2. Launch BBC Sounds (ECP /launch/581836, works with the web remote or ECP).
+  3. Local page fires -> drop shell -> root shell -> script runs.
+- Staging after IP changes: DEVICE_IP=<dev> python3 webview/tools/build_pkg.py
+  (now installs the wrapper!), then rootcmd chunk upload
+  (curl -X POST --data-binary @chunk "$RC?cat>/nvram/tmp/gated.zip", 256 KB
+  chunks) + cp into /nvram/plugins + desc. rootcmd is brought up by the iPlayer
+  recovery path (launch 11703 -> queue runAll) with root_patch running
+  appstore/patchonly.sh; rootcmd keeps dying across exploit sessions, so stage
+  promptly while it is up.
+- desc_cache.json.gz is deleted by the boot sync every boot; the zip survives
+  while the device cannot reach the catalog (its DNS points at the dead PC
+  server). If real DNS returns, re-stage or the next boot may revert the zip.
+- Useful probe idiom: read the real /nvram from the session root shell via
+  /proc/1/root/nvram AFTER patch6 runs (see .amp/in/postboot-probe3.sh).
+  /www/incoming is bind-mounted /nvram/incoming served on device :80 - a
+  PC-readable mirror path for boot-survival checks (place the mirror while
+  rootcmd is up).
+
+## Stock-app restore: CLOSED (2026-12-24 ~23:00)
+
+- User called it off ("js leave it lowk doesnt matter to restore it"). Do not
+  reopen the dev-app route: it is structurally dead. devlib.zip is a DCL
+  component library (never in the launcher); dev.zip installs need a developer
+  auth token ("Auth token required to install dev channels on this device",
+  sideloaded_signed_pkg_devids); and webkit apps exit ~0.8 s from any dev slot
+  anyway (stock Sounds is webkit). Full write-up in NOTES.md
+  "DEV-APP ROUTE CLOSED + second stock slot experiment".
+- Harmless leftovers on device: /nvram/plugins/999001.zip + 999001.unloaded
+  (byte-identical stock package), `999001` appended to PluginOrder in
+  /nvram/system.conf.db, fw.channels.force-keep-list = "581836,999001" in
+  ServiceConfig.json. Remove if ever needed; they changed nothing observable.
+- Also learned and reusable: `PluginOrder` row = the plugin registry;
+  `fw.channels.add-list` installs catalog channels by id;
+  `fw.channels.force-keep-list` is why the gated exploit slot survives boots;
+  desc_cache.json.gz at /nvram gets evicted at boot; log-tag strings in
+  libUILib are table-indexed and cannot be xref'd.
+
+## Current standing setup (unchanged)
+
+- Device <device-ip>, PC <pc-ip> (phone hotspot "<hotspot-ssid>").
+  Persistence: gated 581836 package (poc_local armed) survives hijack-free
+  reboots; re-root = root_patch listeners on PC (4467 drop / 5566 root /
+  2325 terminal) + `curl -X POST http://<device-ip>:8060/launch/581836`,
+  wait 60-90 s, then rootcmd http://<device-ip>:18080/cgi-bin/rootcmd
+  (store token <store-token>).
+- DNS hijack: dnslog.py on PC (intercept ^www\.live\.bbctvapps\.co\.uk$,
+  DoH upstream) + server.py; device DNS points at the PC.
+
+## Config-driven cleanup (2026-12-24 late) - DONE, awaiting user test
+
+- Everything PC-side now resolves through webview/tools/devnet.py (device:
+  arg/env > config.jsonc device.ip > SSDP; PC: config pcIp > route-to-device
+  > default route) and reads values through config.jsonc. setup.sh is the
+  normal entry point: `sudo ./setup.sh [ip]` (start), stop, restart, status,
+  dns, dns-stop.
+- Stale hardcoded IPs removed this window: appstore/selector.sh, devsh.py,
+  termsh.py (now devnet-resolved), patchonly.sh's <pc-ip> fallback
+  constant (live fallbacks only: env > /nvram/tmp/pc_ip > resolv.conf),
+  dnslog.py docstring IPs, setup.sh usage example.
+- Config parsing is single-source: devnet.get()/devnet.load_jsonc use
+  webview/tools/jsonc.py; devsh/termsh dropped their regex port parsers.
+- Known: webview/public/sqbuild/patchonly.sh still carries the old constant
+  but is an unreferenced artifact. Store token stays in scripts/handoff (the
+  on-device store scripts cannot read config.jsonc).
+- Verified: bash -n over all touched scripts, devsh/termsh/devnet resolve
+  correctly (<device-ip> / <pc-ip> / 2325), selector.sh builds,
+  ./setup.sh status works. User to run `sudo ./setup.sh <device-ip>` for the
+  live test.
+
+## Device returned to stock for testing (2026-12-24 ~23:30)
+
+- 581836.zip = STOCK md5 8f19129b again; desc_cache.json.gz = stock record
+  (md5 806d0cce, from the on-device .orig); poc_local removed. The gated
+  exploit slot is GONE - re-rooting now needs the DNS hijack delivery path
+  (harness page over /tap/sounds) like at the very start.
+- To test stock: `sudo ./setup.sh dns-forward` (new command: plain DNS
+  forwarder, no hijack), reboot the stick, launch Sounds -> official UI.
+- To test the chain: `sudo ./setup.sh` (hijack + webview + site + listeners,
+  launches 581836), then opening Sounds should drop the root shell again.
+- root_patch listener (patchonly.sh arg) is still running on the PC; nothing
+  serves :8898/local_on, so patchonly will NOT re-arm poc_local.
+
+## root.js dynamic drop + proven post-stock root chain (2026-12-24 ~23:10)
+
+- The stuck setup run was root.js's embedded drop ELF still carrying
+  <pc-ip>:4466. root.js now reads pcIp + drop port from /__config at
+  runtime (sync XHR) and computes its own movw/movt + SOCK2 words; nothing
+  is baked in. console.js patchRootSource removed.
+- Re-proven on the stock-restored device: ECP launch 581836 -> harness ->
+  root.js -> drop :4467 -> root :5566 -> patchonly.sh (store daemon + terminal
+  :2325, uid=0 via devsh.py) -> Home. setup.sh is unblocked; just re-run it.
+- Quirk: root_patch's pc_ip publish no-ops pre-patch6 (sandbox has no
+  /nvram); patchonly's resolv.conf fallback covers it.
+
+## Store channel + setup.sh message fixes (2026-12-24 ~23:45)
+
+- Store UI channel: store/setup.sh no longer claims success silently. It
+  tries the live api/install POST, checks /query/apps for id="dev", and falls
+  back to staging dev.zip + dev.zip.md5 + dev.zip.metadata.json into
+  /nvram/incoming (plugin_install's exact format) for Application's boot-time
+  consumer when no dev web server is on :80. Verified live via rootcmd; the
+  staged files are in place - NEXT REBOOT should make the store channel
+  appear in the launcher (patched session only; re-staged every root cycle).
+- store/setup.sh prints the real device IP in the store UI URL (default-route
+  iface via /proc/net/route + ifconfig), no more <device-ip> literal.
+- setup.sh's last line: if the store daemon answers on :18080 it prints the
+  rooted summary (store UI + terminal + re-root hint); the "point the device
+  DNS" instruction only prints when the root cycle did not complete.
+- Gotcha: do not run the full store/setup.sh standalone through rootcmd (it
+  restarts the daemon under itself and the replacement may not bind; happened
+  once, recovered via the chain). Full store setup belongs to patchonly.sh.
+- Repo/device store copies are in sync (md5 c611ff7c). All changes still
+  uncommitted.
+
+## Install-time freeze root-caused and fixed (2026-12-25 ~20:20)
+
+- Root cause of the watchdog reset at app close: both Mali exploits (mtbl,
+  patch6) ended with a blocked repair_reader thread holding the kmalloc-96
+  iovec object A while A was also the CPU-0 freelist head (A->next = 0).
+  Closing the BBC Sounds app tears down the plugin sandbox -> SIGKILLs mtbl
+  and patch6 -> the blocked readv's cleanup kfree(A) frees A again while it
+  is the freelist head -> self-loop/cycle; the next kmalloc-96 follows a
+  bogus pointer -> kernel oops -> watchdog reset (~50% of closes before).
+- Fix in both exploit sources (~/webkit-analysis/tools/patch_kernel_mem.c
+  and ~/webkit-analysis/shell/mali_tbl_5566.c): pre-open
+  /proc/self/task/<rep_tid>/stat before any Mali activity (so the poll
+  allocates nothing in kmalloc-96), and at repair time set go_rep=1, poll
+  the thread until it is blocked in readv ('S'), then msgsnd() a 72-byte
+  SysV message (msg_msg = 0x18 header + 72 = kmalloc-96) to pop A off the
+  freelist.  The freelist becomes empty; when the sandbox kills the process,
+  the readv cleanup kfree(A) returns A to the freelist exactly once.  The
+  msg_msg stays in its private queue (inert).  The old failing-readv repair
+  was removed (g_fail/iov_fail dropped).
+- webview/tools/build_pkg.py: patch_mtbl_local now finds the literal-pool
+  pair (0xbe150002, 0x0100000a) and patches the IP word to 0x0100007f
+  (127.0.0.1); the old movw/movt fixed-offset path is kept as fallback.
+- Persistent chain markers (diagnostics, kept): launcher/patchonly/patch6/
+  mtbl append to the plugin's persist:/chain.step; the launcher rotates the
+  previous run to chain.prev.step at start.  Survives a watchdog reset; read
+  with rootcmd: cat /tmp/plugin/*/persist:/chain.step.
+- Verified on device with fresh-boot chain_test cycles (final package
+  md5 d64cfd0c067e9fc2270505c4c1db6c87, desc 1593a992de20561ab4c4f1ca8f9c695b):
+  21/21 chains that started reached patch6 handoff + setup + install
+  attempt 1 ("Install Success.", Gizzy Store mounted), both logs show
+  "HANDOFF ... blk", kmsg has no oops, and the install's ECP Home close
+  survives.  Pre-fix the close froze ~50%.
+- Remaining non-chain flakes: (1) the NOW boot app's frozen home screen can
+  escalate to a watchdog reset before the chain starts (no launcher markers;
+  dmesg "send core due to watchdog_reset") - user said leave it; (2) the
+  webkit ROP occasionally fails -> poc.html navigates to the stock URL, the
+  app closes on its own, device stays alive (no launcher markers; relaunch
+  581836).  The old 6s post-reboot sleep in chain_test/close_test could also
+  launch into the shutdown; chain_test now waits for the device to go down.
+- Repo changes (exploit ELFs, launcher, patchonly, build_pkg, chain_test)
+  remain uncommitted.
