@@ -220,6 +220,10 @@ class Handler(BaseHTTPRequestHandler):
         hdrs = {k: v for k, v in self.headers.items()
                 if k.lower() not in HOP and k.lower() != "content-length"}
         hdrs["Host"] = TARGET_HOST
+        if route == "vite":
+            # Let the backend learn the real client (the device) even though
+            # this relay connects from localhost.
+            hdrs["X-Real-IP"] = self.client_address[0]
 
         conn.request(self.command, path, body=body, headers=hdrs)
         resp = conn.getresponse()
@@ -310,6 +314,17 @@ class Srv(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+class TLSSrv(Srv):
+    """Accept loop that reports failed handshakes (swallowed by socketserver)."""
+
+    def get_request(self):
+        try:
+            return super().get_request()
+        except ssl.SSLError as e:
+            log(f"TLS-ERR: handshake failed: {e!r}")
+            raise
+
+
 def guard_upstream():
     """Fail early if local DNS would make the origin resolve back to us."""
     try:
@@ -328,7 +343,7 @@ def serve_plain():
 
 
 def serve_tls():
-    srv = Srv(LISTEN, Handler)
+    srv = TLSSrv(LISTEN, Handler)
     srv.socket = _tls_server.wrap_socket(srv.socket, server_side=True)
     log(f"https  on {LISTEN[0]}:{LISTEN[1]} cert={CERT} -> vite {VITE} / origin {TARGET_HOST}")
     srv.serve_forever()

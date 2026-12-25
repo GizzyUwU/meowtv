@@ -26,6 +26,42 @@ if [ ! -d "$NVRAM" ]; then
     exit 1
 fi
 
+# --- diagnostics: keep this run's logs for post-mortem ---------------------
+# /nvram survives the watchdog reboot that a dead Application triggers, so
+# capture the kernel log (includes Application[...] lines and autostart's
+# "Application exit without intent to restart") plus uptime-stamped step
+# markers.  Previous run's logs are rotated to *.prev.log (read them after
+# the next successful chain via rootcmd).
+RUN=$DATA/run
+"$BB" mkdir -p "$RUN" 2>/dev/null
+for f in kmsg steps install hb hang; do
+    [ -f "$RUN/$f.log" ] && "$BB" mv -f "$RUN/$f.log" "$RUN/$f.prev.log" 2>/dev/null
+done
+step() {
+    echo "$("$BB" cut -d' ' -f1 /proc/uptime 2>/dev/null) $*" >> "$RUN/steps.log" 2>/dev/null
+    "$BB" chroot "$REAL" /bin/busybox sh -c "echo 'store: $*' > /dev/kmsg" 2>/dev/null
+}
+step "setup start"
+if [ -f "$RUN/kmsg.pid" ]; then
+    old=$("$BB" cat "$RUN/kmsg.pid" 2>/dev/null)
+    [ -n "$old" ] && "$BB" kill "$old" 2>/dev/null
+fi
+"$BB" chroot "$REAL" /bin/busybox setsid /bin/busybox sh -c \
+    'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; exec cat /dev/kmsg > /nvram/appstore/run/kmsg.log 2>&1' \
+    >/dev/null 2>&1 </dev/null &
+echo $! > "$RUN/kmsg.pid" 2>/dev/null
+# Heartbeat/hang monitor: logs Application's state + ECP responsiveness and
+# dumps kernel stacks if it wedges (see hbmon.sh).  Exits after 4 minutes.
+if [ -f "$DATA/hbmon.sh" ]; then
+    if [ -f "$RUN/hb.pid" ]; then
+        old=$("$BB" cat "$RUN/hb.pid" 2>/dev/null)
+        [ -n "$old" ] && "$BB" kill "$old" 2>/dev/null
+    fi
+    "$BB" chroot "$REAL" /bin/busybox setsid /bin/busybox sh /nvram/appstore/hbmon.sh \
+        >/dev/null 2>&1 </dev/null &
+    echo $! > "$RUN/hb.pid" 2>/dev/null
+fi
+
 # Block software updates with persistent ConfigService overrides.  /etc/hosts
 # lives on the RAM-backed rootfs and would not survive a reboot; the config DB
 # is in /nvram.  BLOCK_UPDATES=0 in store.conf re-enables updates.
@@ -81,7 +117,9 @@ fi
 "$BB" chmod 755 "$RT/bin/busybox" "$RT/store.sh" "$RT/www/cgi-bin/api" "$RT/slotwatch.sh" "$RT/switchapp.sh" 2>/dev/null
 
 # Start inside the real root namespace (chroot to /proc/1/root).
+step "store restart"
 "$BB" chroot "$REAL" /tmp/appstore/bin/busybox sh /tmp/appstore/store.sh restart
+step "store restarted"
 
 # Slot watcher: restores donor channel packages after temporary launches.
 if [ -f "$RT/slotwatch.sh" ]; then
@@ -127,7 +165,9 @@ if [ -f "$pkg" ] && ! dev_mounted; then
     "$BB" cp -f "$DATA/bin/runpi2" "$REAL/tmp/runpi2" 2>/dev/null
     "$BB" cp -f "$DATA/bin/nopoly.so" "$REAL/tmp/nopoly.so" 2>/dev/null
     "$BB" chmod 755 "$REAL/tmp/devweb.sh" "$REAL/tmp/runpi2" "$REAL/tmp/nopoly.so" 2>/dev/null
+    step "devweb start"
     "$BB" chroot "$REAL" /tmp/appstore/bin/busybox sh /tmp/devweb.sh
+    step "devweb done"
     # 2) install through the loopback store API from a DETACHED real-root
     #    helper: installing the dev package makes Application consume
     #    /nvram/incoming/dev.zip, which can close the foreground app and tear
@@ -137,6 +177,7 @@ if [ -f "$pkg" ] && ! dev_mounted; then
     "$BB" cp -f "$DATA/install_store.sh" "$RT/install_store.sh" 2>/dev/null
     "$BB" chmod 755 "$RT/install_store.sh" 2>/dev/null
     "$BB" rm -f "$DATA/run/install.log" 2>/dev/null
+    step "install helper launch"
     "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
         /tmp/appstore/bin/busybox sh /tmp/appstore/install_store.sh \
         >/dev/null 2>&1 < /dev/null &
@@ -149,6 +190,7 @@ if [ -f "$pkg" ] && ! dev_mounted; then
         "$BB" sleep 1
         n=$((n + 1))
     done
+    step "install wait done: $("$BB" head -n 1 "$ilog" 2>/dev/null | "$BB" head -c 160)"
     if [ -f "$ilog" ]; then
         "$BB" cat "$ilog"
     elif [ ! -x "$BB" ]; then
@@ -181,4 +223,5 @@ done
     "$BB" sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' |
     "$BB" grep -v '^127\.' | "$BB" head -1)
 echo "== store UI: http://${DEVIP:-<device-ip-unavailable>}:${PORT:-18080}/  token: $("$BB" cat "$DATA/token")"
+step "setup done"
 echo "=== RECON-DONE"

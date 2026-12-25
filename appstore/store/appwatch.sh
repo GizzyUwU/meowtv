@@ -5,6 +5,9 @@
 # Snapshots land in /nvram/appstore/data/<app>/snap-<ts>.tar (last 3 kept).
 # Restoring them automatically would mean writing under the running registry
 # service, so restore is left manual for now.
+# Leave the chain app's plugin cgroup (Application tears it down on close).
+echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null
+echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null
 AC=/nvram/appstore
 RT=/tmp/appstore
 BB=$RT/bin/busybox

@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+import devnet  # noqa: E402
 import jsonc  # noqa: E402
 
 CONFIG_PATH = os.environ.get("POC_CONFIG") or os.path.join(os.path.dirname(ROOT), "config.jsonc")
@@ -65,6 +66,28 @@ def detect_ip():
             s.close()
     except OSError:
         return ""
+
+
+# The device IP, learned at runtime (X-Real-IP from site.py's relay).
+DEVICE_IP = {"ip": ""}
+
+
+def note_device_ip(ip):
+    if devnet.valid_ip(ip) and not ip.startswith("127."):
+        if DEVICE_IP["ip"] != ip:
+            DEVICE_IP["ip"] = ip
+            print("[net] device IP learned: %s" % ip, flush=True)
+
+
+def pc_ip(cfg=None):
+    """Current PC IP: config override, else route to the device, else default."""
+    cfg = cfg if cfg is not None else read_config()
+    pc = str(cfg.get("pcIp") or "")
+    if devnet.valid_ip(pc):
+        return pc
+    dev = (cfg.get("device") or {}).get("ip") or DEVICE_IP["ip"]
+    pc = devnet.ip_toward(dev)
+    return pc if devnet.valid_ip(pc) else detect_ip()
 
 
 def history_add(kind, value):
@@ -138,6 +161,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        note_device_ip(self.headers.get("X-Real-IP") or "")
 
         if path in ("/mark", "/hb"):
             body = b"ok"
@@ -150,8 +174,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/__config":
             cfg = read_config()
-            if not cfg.get("pcIp"):
-                cfg["pcIp"] = detect_ip()
+            cfg["pcIp"] = pc_ip(cfg)
             self.send_json(cfg)
             return
 

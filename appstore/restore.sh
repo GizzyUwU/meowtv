@@ -7,11 +7,15 @@
 # Env:
 #   STORE_ZIP     local zip of appstore/store to deploy (see deploy.sh)
 #   WEBVIEW_DIR   path to the webview repo (default ../webview)
-#   DEVICE_IP     NowTV/Roku IP (default <device-ip>)
+#   DEVICE_IP     NowTV/Roku IP (default: config.jsonc device.ip, else SSDP)
 set -u
 AP=$(cd "$(dirname "$0")" && pwd)
 WEBVIEW_DIR=${WEBVIEW_DIR:-$AP/../webview}
-DEV=${DEVICE_IP:-${2:-<device-ip>}}
+DEVNET="python3 $WEBVIEW_DIR/tools/devnet.py"
+DEV=${DEVICE_IP:-${2:-}}
+[ -n "$DEV" ] || DEV=$($DEVNET device 2>/dev/null || true)
+[ -n "$DEV" ] || { echo "no device IP (pass it, set DEVICE_IP, or set device.ip in config.jsonc)"; exit 1; }
+APP=$($DEVNET cfg device.launchApp 581836 2>/dev/null)
 PKG=${1:-}
 if [ -n "$PKG" ]; then
   [ -f "$PKG" ] || PKG="$AP/$PKG"
@@ -24,11 +28,11 @@ for i in $(seq 1 30); do
   sleep 2
 done
 
-echo "== launching channel 581836"
+echo "== launching channel $APP"
 for n in 1 2 3 4 5; do
-  curl -s -m5 -X POST -o /dev/null http://$DEV:8060/launch/581836
+  curl -s -m5 -X POST -o /dev/null http://$DEV:8060/launch/$APP
   sleep 4
-  [ "$(curl -s -m5 http://$DEV:8060/query/active-app | grep -c 581836)" = 1 ] && break
+  [ "$(curl -s -m5 http://$DEV:8060/query/active-app | grep -c $APP)" = 1 ] && break
 done
 
 cd "$WEBVIEW_DIR" || exit 1
@@ -53,8 +57,8 @@ EXTRA=""
 [ -n "${STORE_ZIP:-}" ] && EXTRA="$STORE_ZIP:/tmp/own/store.zip"
 DEVICE_IP="$DEV" python3 tools/root_patch.py "$AP/patchonly.sh" $EXTRA > "$ROOT_LOG" 2>&1 &
 RP=$!
-# root_patch keeps listening for the next drop shell.  Free :4466/:5566 when
-# this deploy is done, unless the caller (setup.sh) reuses the listener.
+# root_patch keeps listening for the next drop shell.  Free the drop/:5566
+# ports when this deploy is done, unless the caller (setup.sh) reuses the listener.
 if [ "${KEEP_ROOT_LISTENER:-0}" != 1 ]; then
   trap 'kill "$RP" 2>/dev/null' EXIT INT TERM
 fi

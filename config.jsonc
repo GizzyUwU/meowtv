@@ -16,10 +16,18 @@
 
   "setup": {
     // true: setup.sh also runs appstore/deploy.sh on the NowTV IP.
-    "installAppstore": true
+    "installAppstore": true,
+    // true: setup.sh asks you to reboot the device before the exploit run
+    // (the DNS hijack must be up before the device resolves the hostname).
+    // false (or --no-reboot on the command line): skip the prompt and
+    // continue on the already-running device.
+    "reboot": true
   },
 
   "device": {
+    // Device IP; "" = find it via SSDP. Used to auto-derive the PC IP
+    // (pcIp below) and by root_patch.py / ECP calls.
+    "ip": "",
     // Optional, applied from the root shell after the exploit (no remote).
     // ecpMode: "" (leave) | "limited" | "permissive" | "default"
     //          takes effect after Application restarts.
@@ -49,12 +57,15 @@
   // Lines kept in the on-screen log.
   "logLimit": 500,
 
-  // PC LAN address the drop payload connects back to; "" = autodetect.
-  "pcIp": "<pc-ip>",
+  // PC LAN address the drop payload connects back to. "" = autodetect:
+  // route to the device (device.ip or SSDP), else the default-route IP.
+  "pcIp": "",
 
   "listeners": {
     // drop/root are required by the exploit and always started.
-    "drop": { "port": 4466 },
+    // NOTE: the phone hotspot intercepts port 4466 (v2ray) - keep drop on a
+    // port that passes (4467 verified open).
+    "drop": { "port": 4467 },
     "root": { "port": 5566 },
     // Optional root terminal over the network (netshd), off by default.
     "externalTerm": { "enabled": true, "port": 2325 }

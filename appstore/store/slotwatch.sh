@@ -5,6 +5,9 @@
 # replaced with a library app.  After that app has been in the foreground and
 # the user leaves it, this watcher unmounts the replaced package and restores
 # the donor's own zip.  Runs detached in the real root namespace.
+# Leave the chain app's plugin cgroup (Application tears it down on close).
+echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null
+echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null
 AC=/nvram/appstore
 RT=/tmp/appstore
 BB=$RT/bin/busybox

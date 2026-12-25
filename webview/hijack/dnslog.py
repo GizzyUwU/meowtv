@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """Logging DNS forwarder for the Roku network.
 
-Runs on the PC (<pc-ip>) and answers the device's DNS queries while
+Runs on the PC and answers the device's DNS queries while
 logging every lookup. Point the Roku's DNS at this machine to use it.
 
   ./dnslog.py                      # forward everything upstream
-  ./dnslog.py --override 'api.x.tv=<pc-ip>'
+  ./dnslog.py --override 'api.x.tv=192.168.1.10'
                                    # answer specific names with an IP
 
 Log: stdout (timestamp, client, qtype, name, answer); also appended to
      $DNS_LOG when set.
 """
 import argparse
+import json
 import os
 import re
 import socket
+import ssl
 import struct
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 def _detect_ip():
     """This machine's primary IPv4 address (the hotspot changes it often)."""
@@ -31,7 +35,14 @@ def _detect_ip():
 
 
 LISTEN = _detect_ip()
-UPSTREAMS = ["1.1.1.1", "8.8.8.8"]
+UPSTREAMS = ["8.8.8.8", "1.1.1.1"]
+# DoH endpoints queried over HTTPS (443). Primary: the network's port-53
+# traffic is DNS-hijacked by v2ray, so dnslog's own UDP upstream queries
+# loop back into this process. DoH on 443 bypasses that hijack entirely.
+DOH = ["https://8.8.8.8/resolve", "https://1.1.1.1/dns-query"]
+_ssl_ctx = ssl.create_default_context()
+_doh_cache = {}
+_doh_cache_lock = threading.Lock()
 LOG = os.environ.get("DNS_LOG", "")
 
 # When set, override/intercept answers are only given to these client IPs.
@@ -102,7 +113,90 @@ def make_override_answer(query, ip):
     return header + question + answer
 
 
-def forward(query):
+def question_span(query):
+    """Return (end_of_question_offset, qtype) for a DNS query, best effort."""
+    off = 12
+    while off < len(query):
+        n = query[off]
+        if n == 0:
+            off += 1
+            break
+        if n & 0xC0 == 0xC0:
+            off += 2
+            break
+        off += 1 + n
+    qtype = struct.unpack("!H", query[off:off + 2])[0] if off + 2 <= len(query) else 0
+    return off + 4, qtype
+
+
+def _encode_rdata(rtype, data):
+    if rtype == 1:
+        return socket.inet_aton(data)
+    if rtype == 28:
+        return socket.inet_pton(socket.AF_INET6, data)
+    if rtype == 5:  # CNAME
+        out = b""
+        for label in data.rstrip(".").split("."):
+            out += bytes([len(label)]) + label.encode("latin-1")
+        return out + b"\x00"
+    if rtype == 16:  # TXT
+        payload = data.strip('"').encode("latin-1")
+        return bytes([len(payload)]) + payload
+    return None
+
+
+def build_answer(query, resp):
+    """Build a DNS response packet from a DoH JSON answer."""
+    rcode = resp.get("Status", 2) & 0xF
+    answers = resp.get("Answer") or []
+    qend, _ = question_span(query)
+    body = b""
+    count = 0
+    for a in answers:
+        rtype = a.get("type", 0)
+        if rtype not in (1, 28, 5, 16):
+            continue
+        rdata = _encode_rdata(rtype, str(a.get("data", "")))
+        if rdata is None:
+            continue
+        body += (b"\xc0\x0c" + struct.pack("!HHIH", rtype, 1, int(a.get("TTL", 60)), len(rdata)) + rdata)
+        count += 1
+    header = query[:2] + struct.pack("!HHHHH", 0x8180 | rcode, 1, count, 0, 0)
+    return header + query[12:qend] + body
+
+
+def doh_forward(name, qtype):
+    """Resolve via DoH JSON API; returns (response_body_json, ttl) or None."""
+    key = (name.lower(), qtype)
+    now = time.time()
+    with _doh_cache_lock:
+        hit = _doh_cache.get(key)
+        if hit and hit[1] > now:
+            return hit[0]
+    for url in DOH:
+        try:
+            u = f"{url}?name={urllib.parse.quote(name)}&type={qtype}"
+            req = urllib.request.Request(u, headers={"accept": "application/dns-json"})
+            data = json.loads(urllib.request.urlopen(req, timeout=3, context=_ssl_ctx).read())
+            ttls = [int(a.get("TTL", 60)) for a in (data.get("Answer") or [])] or [60]
+            ttl = max(5, min(300, min(ttls)))
+            with _doh_cache_lock:
+                _doh_cache[key] = (data, now + ttl)
+            return data
+        except Exception:
+            continue
+    return None
+
+
+def forward(query, name, qtype):
+    # DoH over 443 first: UDP:53 upstream is hijacked on this network and
+    # loops back into us.
+    j = doh_forward(name, qtype) if name and name != "?" else None
+    if j is not None:
+        try:
+            return build_answer(query, j)
+        except Exception:
+            pass
     for up in UPSTREAMS:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -138,7 +232,7 @@ def handle(data, addr, sock, overrides, intercept):
         resp = make_override_answer(data, ip)
         log(f"QUERY  {addr[0]:>15}  {qname:<6} {name}  -> {tag} {ip}")
     else:
-        resp = forward(data)
+        resp = forward(data, name, qtype)
         log(f"QUERY  {addr[0]:>15}  {qname:<6} {name}  -> {'upstream' if resp else 'FAIL'}")
     if resp:
         sock.sendto(resp, addr)
@@ -170,8 +264,8 @@ def tcp_client(conn, addr, overrides, intercept):
                 data += chunk
             name, qtype, qname = parse_question(data)
             ip, tag = resolve_local(name, addr[0], overrides, intercept)
-            resp = make_override_answer(data, ip) if ip else forward(data)
-            log(f"QUERY/TCP {addr[0]:>12}  {qname:<6} {name}  -> {tag + ' ' + ip if ip else 'upstream'}")
+            resp = make_override_answer(data, ip) if ip else forward(data, name, qtype)
+            log(f"QUERY/TCP {addr[0]:>12}  {qname:<6} {name}  -> {tag + ' ' + ip if ip else 'upstream' if resp else 'FAIL'}")
             if resp:
                 conn.sendall(struct.pack("!H", len(resp)) + resp)
     except Exception:

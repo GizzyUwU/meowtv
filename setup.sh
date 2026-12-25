@@ -1,45 +1,60 @@
 #!/usr/bin/env bash
 # One-shot setup for the Roku/NowTV WebView PoC workspace, driven by
-# webview/config.json.
+# config.jsonc.
 #
-#   sudo ./setup.sh <nowtv-ip>   start everything and stay in the foreground
+#   sudo ./setup.sh [nowtv-ip]  start everything and stay in the foreground
 #                               (Ctrl-C stops DNS, webview and root listener)
-#   sudo ./setup.sh dns         start ONLY the DNS hijack in the background
-#                               (no device needed; dns-stop stops it)
+#   sudo ./setup.sh dns [iface] start ONLY the DNS hijack in the background
+#                               (no device needed; dns-stop stops it; picks
+#                               iface or prompts when several have an IPv4)
 #   sudo ./setup.sh dns-stop
+#   sudo ./setup.sh dns-forward [iface]
+#                               plain DNS forwarder, no hijack (stock test)
 #   sudo ./setup.sh stop
-#   sudo ./setup.sh restart <nowtv-ip>
+#   sudo ./setup.sh restart [nowtv-ip]
 #   sudo ./setup.sh status
 #
-# Needs root because the DNS hijack listens on UDP :53. If not root it
-# re-runs itself through sudo.
+# The device IP is optional: it comes from the argument, else config.jsonc
+# device.ip, else SSDP discovery. Needs root because the DNS hijack listens
+# on UDP :53; if not root it re-runs itself through sudo.
 #
-# webview/config.json:
+# config.jsonc:
 #   network.hostname        name the device resolves to this PC
 #   network.port            public HTTP port site.py listens on (80)
 #   network.backendPort     internal webview server port (3002)
+#   pcIp                    PC LAN address ("" = autodetect via webview/tools/devnet.py)
 #   setup.installAppstore   also deploy the appstore repo (needs the device)
+#   setup.reboot            false = never prompt for a reboot (or use --no-reboot;
+#                           note the device may still have the hostname cached)
 #   listeners.externalTerm  root terminal after root (tools/root_patch.py)
 #   verboseLogs             extra output here and in the console
-#
-# No TLS/certs: DNS points the name at this PC and the Bun server answers.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
   cat <<EOF
-usage: sudo $0 [-h] [-v] [start|stop|restart|status|dns|dns-stop] [nowtv-ip]
+usage: sudo $0 [-h] [-v] [start|stop|restart|status|dns [iface]|dns-stop|dns-forward [iface]] [nowtv-ip]
 
-  nowtv-ip         required to start (used for ECP calls and the appstore deploy)
-  dns              start only the DNS hijack, in the background (no device)
+  nowtv-ip         optional (argument > config device.ip > SSDP discovery)
+  dns [iface]      start only the DNS hijack, in the background (no device);
+                   iface is the PC NIC the device reaches (e.g. eno1). Without
+                   it you are prompted when several NICs have an IPv4 address.
   dns-stop         stop only the DNS hijack
+  dns-forward [iface]
+                   swap the hijack for a plain DNS forwarder (stock behavior)
   -h, --help       show this help
   -v, --verbose    verbose output: config, commands and a live DNS log tail
+  -n, --no-reboot  skip the reboot prompt (device already up; setup.reboot=false
+                   does the same permanently)
 
 examples:
-  sudo $0 <device-ip>
-  sudo $0 -v <device-ip>
-  sudo $0 dns
+  sudo $0                # resolve the device automatically
+  sudo $0 192.168.1.42   # or pass the device IP explicitly
+  sudo $0 -v
+  sudo $0 -n             # no reboot prompt, continue on the running device
+  sudo $0 dns            # prompts for the interface when several are up
+  sudo $0 dns eno1       # or name the PC interface the device can reach
+  sudo $0 dns-forward
   sudo $0 status
 EOF
 }
@@ -56,13 +71,6 @@ mkdir -p "$RUN"
 
 cfg() {
   python3 "$WV/tools/jsonc.py" "${POC_CONFIG:-$ROOT/config.jsonc}" "$@"
-}
-
-detect_pc_ip() {
-  local ip
-  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") { print $(i+1); exit }}')
-  [ -n "$ip" ] || ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-  printf '%s' "$ip"
 }
 
 app_running() { # app_running <id>: ECP reports this app as active
@@ -96,7 +104,7 @@ ecp_info() { # read-only ECP state of the NowTV device
   printf 'mode=%s developer=%s' "${mode:-?}" "${dev:-none}"
 }
 
-PC_IP=$(detect_pc_ip)
+PC_IP=""
 HOSTNAME_=$(cfg network hostname)
 PORT=$(cfg network port)
 PORT=${PORT:-80}
@@ -104,6 +112,9 @@ BACKEND_PORT=$(cfg network backendPort)
 BACKEND_PORT=${BACKEND_PORT:-3002}
 DEVICE_IP=""
 INSTALL_APPSTORE=$(cfg setup installAppstore)
+REBOOT=$(cfg setup reboot)
+REBOOT=${REBOOT:-True}
+NO_REBOOT=0
 EXT_TERM=$(cfg listeners externalTerm enabled)
 EXT_PORT=$(cfg listeners externalTerm port)
 DROP_PORT=$(cfg listeners drop port)
@@ -116,16 +127,26 @@ LAUNCH_APP=$(cfg device launchApp)
 VERBOSE=$([ "$(cfg verboseLogs)" = "True" ] && echo 1 || echo 0)
 
 # ./setup.sh [-h] [-v] [start|stop|restart|status] [nowtv-ip]
+# ./setup.sh dns|dns-forward [iface]
 CMD=start
+DNS_IFACE=""
+POSITIONAL=()
 for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
     -v|--verbose) VERBOSE=1 ;;
-    start|stop|restart|status|dns|dns-stop) CMD=$arg ;;
+    -n|--no-reboot) NO_REBOOT=1 ;;
+    start|stop|restart|status|dns|dns-stop|dns-forward) CMD=$arg ;;
     -*) echo "unknown option: $arg (try -h)"; exit 1 ;;
-    *) DEVICE_IP=$arg ;;
+    *) POSITIONAL+=("$arg") ;;
   esac
 done
+if [ "${#POSITIONAL[@]}" -ge 1 ]; then
+  case "$CMD" in
+    dns|dns-forward) DNS_IFACE=${POSITIONAL[0]} ;;
+    *) DEVICE_IP=${POSITIONAL[0]} ;;
+  esac
+fi
 
 # :53 needs root.  status is read-only, so it runs unprivileged.
 if [ "$CMD" != status ] && [ "$(id -u)" != 0 ]; then
@@ -133,9 +154,102 @@ if [ "$CMD" != status ] && [ "$(id -u)" != 0 ]; then
   exec sudo -E -- "$0" "$@"
 fi
 
+resolve_network() {
+  # Device IP: argument > config.jsonc device.ip > SSDP discovery.
+  # PC IP: config.jsonc pcIp > source IP toward the device > default route.
+  # Same order webview/tools/devnet.py implements for every other tool; a
+  # retry covers the SSDP answer sometimes arriving late.
+  local out pc dev try
+  for try in 1 2 3; do
+    out=$(python3 "$WV/tools/devnet.py" resolve ${DEVICE_IP:+--device "$DEVICE_IP"} 2>/dev/null || true)
+    pc=$(printf '%s\n' "$out" | sed -n 's/^pc=//p')
+    dev=$(printf '%s\n' "$out" | sed -n 's/^device=//p')
+    [ -n "$pc" ] && [ -n "$dev" ] && break
+    sleep 1
+  done
+  PC_IP=${pc:-}
+  [ -n "$DEVICE_IP" ] || DEVICE_IP=${dev:-}
+}
+
+iface_ip() { # iface_ip <iface>: IPv4 address of a named interface, or ""
+  ip -4 -o addr show dev "$1" up scope global 2>/dev/null |
+    awk 'NR==1 { split($4, a, "/"); print a[1] }'
+}
+
+list_ifaces() { # lines "iface ipv4" for non-loopback UP interfaces with IPv4
+  ip -4 -o addr show up scope global 2>/dev/null |
+    awk '{ n=$2; sub(/:$/, "", n); split($4, a, "/"); print n, a[1] }'
+}
+
+resolve_dns_ip() {
+  # DNS listens on one PC interface: explicit `setup.sh dns <iface>` wins,
+  # otherwise prompt when several interfaces have an IPv4 address (the
+  # default-route NIC is often not the one the NowTV can reach).
+  local iface=${DNS_IFACE:-} name ip idx choice
+  local -a names=() ips=()
+  if [ -n "$iface" ]; then
+    PC_IP=$(iface_ip "$iface")
+    [ -n "$PC_IP" ] ||
+      { echo "interface '$iface' is not up with an IPv4 address"; exit 1; }
+    say "DNS interface: $iface ($PC_IP)"
+    return 0
+  fi
+  while read -r name ip; do
+    [ -n "$name" ] || continue
+    names+=("$name")
+    ips+=("$ip")
+  done < <(list_ifaces)
+  if [ "${#names[@]}" -eq 0 ]; then
+    resolve_network
+    [ -n "$PC_IP" ] || { echo "could not detect the PC IP"; exit 1; }
+    return 0
+  elif [ "${#names[@]}" -eq 1 ]; then
+    PC_IP=${ips[0]}
+    say "DNS interface: ${names[0]} ($PC_IP)"
+    return 0
+  elif [ -t 0 ]; then
+    say "Choose the PC interface the NowTV can reach (its DNS goes there):"
+    idx=1
+    for name in "${names[@]}"; do
+      printf '   %d) %-12s %s\n' "$idx" "$name" "${ips[$((idx-1))]}"
+      idx=$((idx+1))
+    done
+    while :; do
+      printf '   interface [1-%d] (number or name): ' "${#names[@]}"
+      read -r choice || exit 1
+      [ -z "$choice" ] && choice=1
+      if [ "$choice" -ge 1 ] 2>/dev/null &&
+         [ "$choice" -le "${#names[@]}" ]; then
+        PC_IP=${ips[$((choice-1))]}
+        say "DNS interface: ${names[$((choice-1))]} ($PC_IP)"
+        return 0
+      fi
+      for idx in "${!names[@]}"; do
+        if [ "${names[$idx]}" = "$choice" ]; then
+          PC_IP=${ips[$idx]}
+          say "DNS interface: $choice ($PC_IP)"
+          return 0
+        fi
+      done
+      echo "   unknown interface: $choice"
+    done
+  fi
+  # Non-interactive: fall back to the old auto-detection.
+  resolve_network
+  [ -n "$PC_IP" ] || { echo "could not detect the PC IP"; exit 1; }
+}
+
 say() { echo "== $*"; }
 proc_cmd() { tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null; }
 proc_alive() { [ -n "$1" ] && [ -d "/proc/$1" ]; }
+stop_pidfile() { # stop_pidfile <name>: kill the pidfile process, drop the file
+  local pid
+  if [ -f "$RUN/$1.pid" ]; then
+    pid=$(cat "$RUN/$1.pid" 2>/dev/null || true)
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    rm -f "$RUN/$1.pid"
+  fi
+}
 running() { # running <pidfile> [cmdline-pattern]: pid is alive and is that process
   [ -f "$1" ] || return 1
   local pid; pid=$(cat "$1" 2>/dev/null) || return 1
@@ -213,11 +327,7 @@ stop() {
   # KEEP_DNS=1: start() is about to reuse an already-running hijack.
   for f in webview site root dns; do
     [ "${KEEP_DNS:-0}" = 1 ] && [ "$f" = dns ] && continue
-    if [ -f "$RUN/$f.pid" ]; then
-      pid=$(cat "$RUN/$f.pid" 2>/dev/null || true)
-      [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
-      rm -f "$RUN/$f.pid"
-    fi
+    stop_pidfile "$f"
   done
   # orphans from earlier runs/hijack setups (old names included)
   [ "${KEEP_DNS:-0}" = 1 ] || kill_matching "dnslog\.py"
@@ -247,9 +357,16 @@ device_uptime() {
 wait_reboot() {
   # DNS answers are cached by the device at boot, so the hijack has to be up
   # before the device starts: ask for a reboot and wait for ECP to come back.
+  # setup.noReboot=false or --no-reboot skips the prompt (device already up).
   local before now i
   before=$(device_uptime)
-  if [ -t 0 ]; then
+  if [ "$NO_REBOOT" = 1 ] || [ "$REBOOT" != "True" ]; then
+    if [ -n "$before" ]; then
+      say "device is up (uptime ${before}s) - skipping the reboot prompt"
+      return 0
+    fi
+    say "reboot skipped - waiting for the device to come up"
+  elif [ -t 0 ]; then
     say "reboot the NowTV now (Settings > System > Power > System restart)"
     printf '   press Enter once it is rebooting... '
     read -r _ || true
@@ -276,48 +393,77 @@ wait_reboot() {
   return 1
 }
 
+dns_matches() { # dns_matches <cmdline> <hijack|forward>: is it already what we want?
+  case "$1" in
+    *"--listen $PC_IP "*) ;;
+    *) return 1 ;;
+  esac
+  case "$2" in
+    hijack) case "$1" in *--intercept*) return 0 ;; *) return 1 ;; esac ;;
+    *) case "$1" in *--intercept*) return 1 ;; *) return 0 ;; esac ;;
+  esac
+}
+
+dns_pattern() { # regex matching exactly network.hostname
+  printf '^%s$' "$(printf '%s' "$HOSTNAME_" | sed 's/\./\\./g')"
+}
+
+start_dns() { # start the DNS hijack, or keep the one already running
+  # $1 = "hijack" (default: answer network.hostname with this PC) or
+  # "forward" (pure logging forwarder: the device behaves like stock).
+  local mode=${1:-hijack}
+  local args=() cur pid
+  if [ "$mode" = hijack ]; then
+    args=(--intercept "$(dns_pattern)")
+    say "DNS hijack: $HOSTNAME_ -> $PC_IP for all clients (dnslog on $PC_IP:53)"
+  else
+    say "DNS forwarder: real answers for everything, lookups logged (dnslog on $PC_IP:53)"
+  fi
+  if running "$RUN/dns.pid" dnslog.py; then
+    pid=$(cat "$RUN/dns.pid")
+    cur=$(proc_cmd "$pid")
+    if dns_matches "$cur" "$mode"; then
+      say "DNS already up (pid $pid) - keeping it"
+      return 0
+    fi
+    say "DNS is up on a different address/mode - restarting (was: $cur)"
+    stop_pidfile dns
+    sleep 0.5
+  fi
+  free_port 53 udp
+  if port_busy 53 udp; then
+    say "WARNING: :53 is still held by a process outside this setup"
+  fi
+  if [ "${VERBOSE:-0}" = 1 ]; then
+    say "  config: ${POC_CONFIG:-$ROOT/config.jsonc}"
+    say "  pc=$PC_IP ecp-device=${DEVICE_IP:--} hostname=$HOSTNAME_ port=$PORT"
+    say "  dns cmd: python3 $WV/hijack/dnslog.py --listen $PC_IP ${args[*]:-}"
+  fi
+  launch dns "$RUN/dns.log" python3 "$WV/hijack/dnslog.py" --listen "$PC_IP" "${args[@]}"
+}
+
 start() {
+  resolve_network
   [ -n "$PC_IP" ] || { echo "could not detect the PC IP"; exit 1; }
-  [ -n "$HOSTNAME_" ] || { echo "network.hostname missing in webview/config.json"; exit 1; }
   [ -n "$DEVICE_IP" ] ||
-    { echo "NowTV IP required: sudo $0 <nowtv-ip>"; exit 1; }
+    { echo "could not find the NowTV (pass its IP, or set device.ip in config.jsonc)"; exit 1; }
+  [ -n "$HOSTNAME_" ] || { echo "network.hostname missing in config.jsonc"; exit 1; }
+  say "device: $DEVICE_IP  pc: $PC_IP"
 
   # Keep an already-running DNS hijack: restarting it is what causes the
   # device's cached answer to go stale.  Only the other components restart.
-  local keep_dns=0
-  if running "$RUN/dns.pid" dnslog.py; then
-    keep_dns=1
-    KEEP_DNS=1
-    say "DNS hijack already up (pid $(cat "$RUN/dns.pid")) - keeping it"
-  fi
+  if running "$RUN/dns.pid" dnslog.py; then KEEP_DNS=1; fi
   stop >/dev/null 2>&1 || true
   KEEP_DNS=0
 
-  # :53, :80 and :443 are required by this setup: take them over.
-  [ "$keep_dns" = 1 ] || free_port 53 udp
+  # :80 and :443 are required by this setup: take them over (:53 in start_dns).
   free_port "$PORT" tcp
   free_port 443 tcp
-  if [ "$keep_dns" != 1 ] && port_busy 53 udp; then
-    say "WARNING: :53 is still held by a process outside this setup"
-  fi
   if port_busy "$PORT" tcp; then
     say "WARNING: :$PORT is still held by a process outside this setup"
   fi
 
-  if [ "$keep_dns" = 1 ]; then
-    say "DNS hijack: $HOSTNAME_ -> $PC_IP (reusing pid $(cat "$RUN/dns.pid"))"
-  else
-    local pat
-    pat="^$(printf '%s' "$HOSTNAME_" | sed 's/\./\\./g')\$"
-    say "DNS hijack: $HOSTNAME_ -> $PC_IP for all clients (dnslog on $PC_IP:53)"
-    if [ "$VERBOSE" = 1 ]; then
-      say "  config: ${POC_CONFIG:-$ROOT/config.jsonc}"
-      say "  pc=$PC_IP ecp-device=$DEVICE_IP hostname=$HOSTNAME_ port=$PORT"
-      say "  dns cmd: python3 $WV/hijack/dnslog.py --listen $PC_IP --intercept $pat"
-    fi
-    launch dns "$RUN/dns.log" python3 "$WV/hijack/dnslog.py" --listen "$PC_IP" \
-      --intercept "$pat"
-  fi
+  start_dns
 
   say "WebView server (backend): 127.0.0.1:$BACKEND_PORT (python3 webview/server.py)"
   launch webview "$RUN/webview.log" env PORT="$BACKEND_PORT" POC_HISTORY="$RUN/history.log" python3 "$WV/server.py"
@@ -375,7 +521,13 @@ start() {
   fi
 
   echo
-  say "point the device DNS at $PC_IP, then open the target app"
+  if [ "$INSTALL_APPSTORE" = "True" ] &&
+     curl -s -m 5 -o /dev/null "http://$DEVICE_IP:18080/"; then
+    say "rooted - store UI: http://$DEVICE_IP:18080/  terminal: python3 webview/tools/termsh.py"
+    say "after a reboot: re-run sudo $0 (dns hijack is already live; opening BBC Sounds re-triggers the chain)"
+  else
+    say "point the device DNS at $PC_IP, then open the target app"
+  fi
 }
 
 status() {
@@ -398,30 +550,26 @@ status() {
 dns_only() {
   # Keep the hijack up on its own (e.g. while the device is rebooted or while
   # another setup step runs), so the device's DNS cache is always pointed here.
-  [ -n "$PC_IP" ] || { echo "could not detect the PC IP"; exit 1; }
-  [ -n "$HOSTNAME_" ] || { echo "network.hostname missing in config"; exit 1; }
-  local pat
-  pat="^$(printf '%s' "$HOSTNAME_" | sed 's/\./\\./g')\$"
-  if running "$RUN/dns.pid" dnslog.py; then
-    say "DNS hijack already running (pid $(cat "$RUN/dns.pid")): $HOSTNAME_ -> $PC_IP"
-    return 0
-  fi
-  free_port 53 udp
-  port_busy 53 udp &&
-    say "WARNING: :53 is still held by a process outside this setup"
-  say "DNS hijack: $HOSTNAME_ -> $PC_IP (dnslog on $PC_IP:53)"
-  launch dns "$RUN/dns.log" python3 "$WV/hijack/dnslog.py" --listen "$PC_IP" \
-    --intercept "$pat"
+  resolve_dns_ip
+  [ -n "$HOSTNAME_" ] || { echo "network.hostname missing in config.jsonc"; exit 1; }
+  start_dns hijack
   say "DNS runs in the background; stop it with: sudo $0 dns-stop"
 }
 
+dns_forward() {
+  # Same DNS service without the hijack: real answers for every name, so the
+  # device behaves exactly like stock (used to test the restored state).
+  resolve_dns_ip
+  stop_pidfile dns
+  kill_matching "dnslog\\.py"
+  sleep 0.5
+  [ -n "$HOSTNAME_" ] || { echo "network.hostname missing in config.jsonc"; exit 1; }
+  start_dns forward
+  say "DNS forwarder runs in the background; back to the hijack with: sudo $0 dns"
+}
+
 dns_stop() {
-  local pid
-  if [ -f "$RUN/dns.pid" ]; then
-    pid=$(cat "$RUN/dns.pid" 2>/dev/null || true)
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
-    rm -f "$RUN/dns.pid"
-  fi
+  stop_pidfile dns
   kill_matching "dnslog\.py"
   say "dns stopped"
 }
@@ -447,6 +595,7 @@ case "$CMD" in
   restart) stop; sleep 1; start; hold ;;
   status) status ;;
   dns) dns_only ;;
+  dns-forward) dns_forward ;;
   dns-stop) dns_stop ;;
-  *) echo "usage: $0 [start|stop|restart|status|dns|dns-stop] [nowtv-ip]"; exit 1 ;;
+  *) echo "usage: $0 [start|stop|restart|status|dns|dns-stop|dns-forward] [nowtv-ip]"; exit 1 ;;
 esac

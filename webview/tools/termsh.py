@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Interactive raw terminal client for the device netshd (config port)."""
 import os
-import re
 import select
 import socket
 import sys
@@ -9,20 +8,15 @@ import termios
 import time
 import tty
 
+import devnet
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG = os.path.join(HERE, '..', '..', 'config.jsonc')
-HOST = os.environ.get('ROKU_HOST', '<device-ip>')
+HOST = os.environ.get('ROKU_HOST') or devnet.resolve_pc(
+    devnet.load_jsonc(devnet._config_path()))[1]
 
 
 def port():
-    try:
-        txt = open(CONFIG).read()
-        m = re.search(r'"externalTerm"\s*:\s*\{[^}]*"port"\s*:\s*(\d+)', txt)
-        if m:
-            return int(m.group(1))
-    except OSError:
-        pass
-    return 2325
+    return int(devnet.get('listeners.externalTerm.port', 2325))
 
 
 def main():

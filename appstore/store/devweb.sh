@@ -8,6 +8,9 @@
 # basename(argv[0])).
 exec 2>&1
 BB=/bin/busybox
+STEPS=/nvram/appstore/run/steps.log
+step() { echo "$(cut -d' ' -f1 /proc/uptime 2>/dev/null) devweb: $*" >> "$STEPS" 2>/dev/null; echo "devweb: $*" > /dev/kmsg 2>/dev/null; }
+step "start"
 # clean previous devroot mounts (they stack; newest first wins)
 for m in \
   tmp/devroot/tmp/devroot/cgi-bin/nvram tmp/devroot/tmp/devroot/incoming \
@@ -63,14 +66,15 @@ mount --bind /www/cgi-bin/pkgs /tmp/devroot/cgi-bin/pkgs
 # kill any old mongoose BY PID, then start ours on :80
 for p in $(ls /proc | grep -E '^[0-9]+$'); do
   cmd=$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)
-  case "$cmd" in *mongoose*) kill $p 2>/dev/null;; esac
+  case "$cmd" in *mongoose*) step "kill $p $cmd"; kill $p 2>/dev/null;; esac
 done
 sleep 1
 LD_PRELOAD=/tmp/nopoly.so setsid /bin/busybox sh -c \
-  'chroot /tmp/devroot /bin/mongoose -r /cgi-bin -p 80 -g /mongoose/.htpasswd -R rokudev -C "/cgi-bin/plugin_install$|/cgi-bin/plugin_inspect$|/cgi-bin/plugin_package$|/cgi-bin/plugin_swup$|/cgi-bin/plugin_voice$" -u app -z 300000 >/tmp/mg-dev.log 2>&1 &' \
+  'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; chroot /tmp/devroot /bin/mongoose -r /cgi-bin -p 80 -g /mongoose/.htpasswd -R rokudev -C "/cgi-bin/plugin_install$|/cgi-bin/plugin_inspect$|/cgi-bin/plugin_package$|/cgi-bin/plugin_swup$|/cgi-bin/plugin_voice$" -u app -z 300000 >/tmp/mg-dev.log 2>&1 &' \
   </dev/null >/dev/null 2>&1
 sleep 2
 echo "-- mongoose --"
 netstat -ltn 2>/dev/null | grep ':80 '
+step "netstat $(netstat -ltn 2>/dev/null | grep ':80 ' | tr '\n' ' ')"
 cat /tmp/mg-dev.log 2>/dev/null
 echo DEVWEB-DONE

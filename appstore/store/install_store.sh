@@ -11,15 +11,27 @@
 # below); the retry loop is a safety net for 577 / transient failures.
 # Success = dev.status "Install Success." AND the Gizzy Store package mounted
 # under /tmp/plugin.  Log: /nvram/appstore/run/install.log
+# Leave the chain app's plugin cgroup: Application tears that cgroup down when
+# it closes the channel; this helper must survive to finish the install.
+echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null
+echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null
 BB=${STORE_BB:-/tmp/appstore/bin/busybox}
 [ -x "$BB" ] || BB=/bin/busybox
 NVRAM=${STORE_NVRAM:-/nvram}
 AC=${STORE_ROOT:-$NVRAM/appstore}
 DEVSTATUS=${DEVCGI_HOME:-/www}/cgi-bin/pkgs/dev.status
 LOG=$AC/run/install.log
+# Test hook: wait while /nvram/appstore/pause_install exists (used to hold
+# the chain open at the app-close step while debugging; absent normally).
+while [ -f "$AC/pause_install" ]; do "$BB" sleep 1; done
 "$BB" mkdir -p "$AC/run" 2>/dev/null
 : > "$LOG"
 log() { echo "$@" >> "$LOG"; }
+STEPS=/nvram/appstore/run/steps.log
+step() {
+    echo "$("$BB" cut -d' ' -f1 /proc/uptime 2>/dev/null) install: $*" >> "$STEPS" 2>/dev/null
+    echo "install: $*" > /dev/kmsg 2>/dev/null
+}
 
 dev_mounted() {
     for m in /tmp/plugin/*/pkg:/manifest; do
@@ -28,6 +40,26 @@ dev_mounted() {
     done
     return 1
 }
+
+# Close the chain app (BBC Sounds, 581836) before installing.  The dev install
+# makes Application close the foreground channel itself, which sometimes
+# stalls Application and trips its watchdog (device reset).  This helper runs
+# detached in the real root namespace, so it survives the sandbox teardown;
+# pressing Home first means the install has no foreground app to close.
+step "closing chain app via ECP Home"
+"$BB" wget -q -O /dev/null --post-data="" \
+    "http://127.0.0.1:8060/keypress/Home" 2>/dev/null
+n=0
+while [ "$n" -lt 10 ]; do
+    a=$("$BB" wget -q -O - "http://127.0.0.1:8060/query/active-app" 2>/dev/null)
+    case "$a" in
+        *'type="home"'*) break ;;
+    esac
+    "$BB" sleep 1
+    n=$((n + 1))
+done
+step "chain app closed after ${n}s"
+"$BB" sleep 2
 
 installed=0
 status=""
@@ -49,10 +81,12 @@ while [ "$attempt" -lt 6 ]; do
     ts=$("$BB" date +%s)
     "$BB" echo $((ts - 3600)) > "$NVRAM/incoming/swup_check" 2>/dev/null
     "$BB" chmod 666 "$NVRAM/incoming/swup_check" 2>/dev/null
+    step "attempt $attempt POST"
     resp=$("$BB" wget -q -O - --post-data="" \
         "http://127.0.0.1:18080/cgi-bin/api/install?name=gizzy-store.zip&launch=0" \
         2>/dev/null)
     log "attempt $attempt: $(printf '%s' "$resp" | "$BB" head -c 400)"
+    step "attempt $attempt resp: $(printf '%s' "$resp" | "$BB" head -c 120)"
     badresp=0
     case "$resp" in
         *'"ok":true'*) ;;
@@ -79,7 +113,9 @@ while [ "$attempt" -lt 6 ]; do
 done
 if [ "$installed" = 1 ]; then
     log "== store UI channel installed (not launched) attempt=$attempt"
+    step "installed attempt=$attempt"
     exit 0
 fi
 log "!! store UI channel install failed (dev.status: ${status:-none})"
+step "FAILED status=${status:-none}"
 exit 1

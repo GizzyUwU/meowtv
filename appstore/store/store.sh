@@ -32,7 +32,10 @@ start)
     cd "$RT" 2>/dev/null || cd /tmp
     # The inner shell writes its pid and then execs httpd, so PIDF is the
     # httpd pid. setsid detaches it from the root shell.
-    "$BB" setsid "$BB" sh -c 'echo $$ > "$1"; exec "$2" httpd -f -p "0.0.0.0:$3" -h "$4"' \
+    # Move to the root cgroup first: this daemon is started from the chain
+    # app's sandbox shell, and Application tears the plugin cgroup down when
+    # it closes the channel (the daemon must survive that).
+    "$BB" setsid "$BB" sh -c 'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; echo $$ > "$1"; exec "$2" httpd -f -p "0.0.0.0:$3" -h "$4"' \
         sh "$PIDF" "$BB" "$PORT" "$RT/www" >"$LOG" 2>&1 <"$EMPTY" &
     "$BB" sleep 1
     if running; then

@@ -6,7 +6,8 @@
 set -u
 AP=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-/tmp/gizzy-store.zip}
-DEVICE_IP=${DEVICE_IP:-<device-ip>}
+# Device IP: explicit DEVICE_IP, else config.jsonc device.ip, else SSDP.
+DEVICE_IP=${DEVICE_IP:-$(python3 "$AP/../webview/tools/devnet.py" device 2>/dev/null)}
 
 python3 - "$OUT" "$AP/selector" <<'PY'
 import os, sys, zipfile
