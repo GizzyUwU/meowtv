@@ -28,7 +28,7 @@ ECP=${ECP:-http://127.0.0.1:8060}
 DEVCGI_HOME=${DEVCGI_HOME:-/www}
 INCOMING=$NVRAM/incoming
 # Reported by status; bump when the store web UI / API changes.
-STORE_VERSION=${STORE_VERSION:-2026-12-25.15}
+STORE_VERSION=${STORE_VERSION:-2026-12-26.1}
 
 TMPD=/tmp/store.$$
 "$BB" mkdir -p "$TMPD"
@@ -67,6 +67,17 @@ qs_get() {
 
 json() {
     printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1"
+}
+
+# URL-safe base64 without padding -> raw bytes.  The web UI / push.sh pass
+# URLs as ?b64=... so query-string encoding never mangles them.
+b64url_decode() {
+    b=$(printf '%s' "$1" | "$BB" tr -- '-_' '+/')
+    case $(( ${#b} % 4 )) in
+        2) b="$b==" ;;
+        3) b="$b=" ;;
+    esac
+    printf '%s' "$b" | "$BB" base64 -d 2>/dev/null
 }
 
 ok()  { json "{\"ok\":true${1:+,$1}}"; exit 0; }
@@ -460,6 +471,161 @@ apps)
     ;;
 slots)
     ok "\"slots\":$(slot_list)"
+    ;;
+backup_list)
+    # Files in a full backup: every library package, every app's saved data
+    # snapshot, devlib.name and store.conf.  Token required (snapshots hold
+    # other apps' registry data).  /cgi-bin/api/file?path=... serves them.
+    files=""
+    addf() {
+        [ -f "$2" ] || return 0
+        sz=$("$BB" wc -c < "$2" 2>/dev/null)
+        [ -n "$files" ] && files="$files,"
+        files="$files{\"path\":$(json_str "$1"),\"size\":${sz:-0}}"
+    }
+    for f in "$LIB"/*.zip "$LIB"/*.pkg; do
+        [ -f "$f" ] || continue
+        addf "library/${f##*/}" "$f"
+    done
+    for f in "$AC"/data/*/registry.json; do
+        [ -f "$f" ] || continue
+        p=${f%/registry.json}
+        addf "data/${p##*/}/registry.json" "$f"
+    done
+    addf "devlib.name" "$AC/devlib.name"
+    addf "store.conf" "$AC/store.conf"
+    printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n'
+    printf '{"ok":true,"store_version":"%s","files":[%s]}\n' "$STORE_VERSION" "$files"
+    exit 0
+    ;;
+file)
+    # Download one file from backup_list (token required: snapshots contain
+    # other apps' registry data).  Only the backup set is reachable.
+    path=$(qs_get path 2>/dev/null || true)
+    src=""; ct=application/octet-stream
+    case "$path" in
+        library/*)
+            n=${path#library/}
+            safe_name "$n" || fail "bad path"
+            [ -f "$LIB/$n" ] && src=$LIB/$n
+            ;;
+        data/*/registry.json)
+            n=${path#data/}; n=${n%/registry.json}
+            safe_id "$n" || fail "bad path"
+            [ -f "$AC/data/$n/registry.json" ] && src=$AC/data/$n/registry.json
+            ct=application/json
+            ;;
+        store.conf|devlib.name)
+            [ -f "$AC/$path" ] && src=$AC/$path
+            ct=text/plain
+            ;;
+        *)
+            fail "bad path"
+            ;;
+    esac
+    [ -n "$src" ] || fail "file not found"
+    printf 'Content-Type: %s\r\nContent-Disposition: attachment; filename="%s"\r\nCache-Control: no-store\r\n\r\n' \
+        "$ct" "${path##*/}"
+    "$BB" cat "$src"
+    exit 0
+    ;;
+restore)
+    # Restore a backup zip (web UI Export backup / push.sh backup): library
+    # packages, per-app data snapshots and devlib.name.  Token required.
+    [ "$REQUEST_METHOD" = POST ] || fail "POST required"
+    tmp=$TMPD/restore.zip
+    "$BB" head -c "$MAX" > "$tmp" || { "$BB" rm -f "$tmp"; fail "write failed"; }
+    sz=$("$BB" wc -c < "$tmp" 2>/dev/null)
+    if [ -z "$sz" ] || [ "$sz" -lt 22 ]; then
+        "$BB" rm -f "$tmp"; fail "empty or truncated upload"
+    fi
+    if [ "$("$BB" head -c 2 "$tmp")" != "PK" ]; then
+        "$BB" rm -f "$tmp"; fail "not a zip backup"
+    fi
+    if "$BB" unzip -l "$tmp" 2>/dev/null |
+       "$BB" grep -qE '(^|[[:space:]/])\.\.(/|[[:space:]]|$)'; then
+        "$BB" rm -f "$tmp"; fail "bad paths in backup"
+    fi
+    avail=$(free_bytes "$NVRAM")
+    [ "${avail:-0}" -ge "$MIN_FREE" ] || {
+        "$BB" rm -f "$tmp"
+        fail "not enough space: $(( ${avail:-0} / 1048576 )) MB free, need $(( MIN_FREE / 1048576 )) MB"
+    }
+    d=$TMPD/restore
+    "$BB" rm -rf "$d"; "$BB" mkdir -p "$d"
+    "$BB" unzip -o -q "$tmp" -d "$d" 2>/dev/null || {
+        "$BB" rm -rf "$d" "$tmp"; fail "could not unpack backup"
+    }
+    pkgs=0; snaps=0
+    for f in "$d"/library/*.zip "$d"/library/*.pkg; do
+        [ -f "$f" ] || continue
+        n=${f##*/}
+        safe_name "$n" || continue
+        [ "$("$BB" head -c 2 "$f")" = "PK" ] || continue
+        "$BB" cp -f "$f" "$LIB/$n" || continue
+        "$BB" rm -f "$ICOND/$n" "$ICOND/$n.ct" 2>/dev/null
+        pkgs=$((pkgs + 1))
+    done
+    for f in "$d"/data/*/registry.json; do
+        [ -f "$f" ] || continue
+        p=${f%/registry.json}; n=${p##*/}
+        safe_id "$n" || continue
+        [ -f "$LIB/$n" ] || continue
+        "$BB" mkdir -p "$AC/data/$n" 2>/dev/null
+        "$BB" cp -f "$f" "$AC/data/$n/registry.json" && snaps=$((snaps + 1))
+    done
+    if [ -f "$d/devlib.name" ]; then
+        n=$("$BB" head -1 "$d/devlib.name" 2>/dev/null | "$BB" tr -d '\r\n')
+        if [ -n "$n" ] && [ -f "$LIB/$n" ]; then
+            printf '%s\n' "$n" > "$AC/devlib.name"
+        fi
+    fi
+    "$BB" rm -rf "$d" "$tmp"
+    ok "\"packages\":$pkgs,\"snapshots\":$snaps"
+    ;;
+fetch)
+    # Download a package URL on the device and add it to the library.  The
+    # URL arrives base64url-encoded (?b64=).  The device busybox wget speaks
+    # http:// only (no TLS); https URLs get a hint to use push.sh on the PC.
+    b64=$(qs_get b64 2>/dev/null || true)
+    name=$(qs_get name 2>/dev/null || true)
+    [ -n "$b64" ] || fail "missing url"
+    url=$(b64url_decode "$b64")
+    case "$url" in
+        https://*) fail "device wget has no https support; run ./appstore/push.sh <url> on the PC" ;;
+        http://*) ;;
+        *) fail "url must start with http://" ;;
+    esac
+    case "$url" in
+        *' '*|*"'"*|*'"'*|*'`'*|*\\*|*'<'*|*'>'*|*'|'*) fail "bad characters in url" ;;
+    esac
+    if [ -z "$name" ]; then
+        name=${url%%\?*}; name=${name##*/}
+    fi
+    case "$name" in *.zip|*.pkg) ;; *) name="$name.zip" ;; esac
+    name=$(printf '%s' "$name" | "$BB" tr -c 'A-Za-z0-9._-' '_' | "$BB" head -c 120)
+    safe_name "$name" || fail "bad package name"
+    avail=$(free_bytes "$LIB")
+    [ "${avail:-0}" -ge "$MIN_FREE" ] ||
+        fail "not enough space: $(( ${avail:-0} / 1048576 )) MB free, need $(( MIN_FREE / 1048576 )) MB"
+    tmp=$LIB/.$name.part
+    "$BB" wget -q -O "$tmp" "$url" 2>/dev/null
+    sz=$("$BB" wc -c < "$tmp" 2>/dev/null)
+    if [ -z "$sz" ] || [ "$sz" -lt 100 ]; then
+        "$BB" rm -f "$tmp"
+        fail "download failed (device wget speaks http:// only; use ./appstore/push.sh <url> for https)"
+    fi
+    if [ "$("$BB" head -c 2 "$tmp")" != "PK" ]; then
+        "$BB" rm -f "$tmp"; fail "downloaded file is not a zip package"
+    fi
+    d=$TMPD/chk; "$BB" rm -rf "$d"; "$BB" mkdir -p "$d"
+    "$BB" unzip -o -q "$tmp" store.sh www/cgi-bin/api -d "$d" 2>/dev/null
+    if [ -f "$d/store.sh" ] && [ -f "$d/www/cgi-bin/api" ]; then
+        "$BB" rm -f "$tmp"; fail "this is a Gizzy Store bundle; use Update store"
+    fi
+    "$BB" mv -f "$tmp" "$LIB/$name"
+    "$BB" rm -f "$ICOND/$name" "$ICOND/$name.ct"
+    ok "\"name\":$(json_str "$name"),\"size\":$sz"
     ;;
 channels)
     ok "\"channels\":$(list_channels)"

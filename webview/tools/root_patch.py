@@ -174,20 +174,33 @@ def note(msg):
         out(("[.] %s\n" % msg).encode())
 
 
-def read_until(sock, marker, timeout=15.0):
+def read_until(sock, marker, timeout=15.0, stream=False):
+    """Read until marker.  stream=True emits complete lines through out() as
+    they arrive: the device setup chain can run for minutes and the PC wait
+    loop tails this log for progress before the marker arrives."""
     sock.settimeout(timeout)
     data = b""
+    pending = b""
     try:
         while marker not in data:
             c = sock.recv(4096)
             if not c:
                 break
             data += c
+            if stream:
+                pending += c
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    out(line + b"\n")
     except socket.timeout:
         pass
     finally:
         sock.settimeout(None)
-    out(data)
+    if stream:
+        if pending:
+            out(pending)
+    else:
+        out(data)
     return data
 
 
@@ -298,7 +311,11 @@ def session(conn, s5, shell, expl, script, extras):
             rconn.sendall(
                 ("POC_BOOT_APP=%s /tmp/own/busybox sh /tmp/own/recon.sh 2>&1\n"
                  % shlex.quote(BOOT_APP)).encode())
-            script_out = read_until(rconn, b"=== RECON-DONE", 180.0)
+            # A factory-reset device chain (patch6 22s -> setup -> dev
+            # installer flags + Application restart -> devweb -> channel
+            # install) takes ~2-4 min; do not cut it off at 180s and do
+            # stream the output so the PC wait loop sees progress.
+            script_out = read_until(rconn, b"=== RECON-DONE", 600.0, stream=True)
             read_dur(rconn, 0.5)
         else:
             rconn.sendall(b"id; uname -a\n")

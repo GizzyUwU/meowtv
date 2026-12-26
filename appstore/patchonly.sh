@@ -110,13 +110,20 @@ if [ -f /tmp/own/581836-gated.zip ]; then
   if $BB cp -f /tmp/own/581836-gated.zip /proc/1/root/nvram/plugins/581836.zip 2>/dev/null; then
     echo "== persistence: staged gated BBC Sounds package"
     if [ -f /tmp/own/desc-patched.gz ]; then
-      $BB cp -f /tmp/own/desc-patched.gz /proc/1/root/nvram/desc_cache.json.gz 2>/dev/null
+      # Fallback seed only: the live /nvram/desc_cache.json.gz is patched on
+      # device by store setup.sh (match_desc_cache) so it keeps the device's
+      # current catalog version instead of being replaced by an old snapshot.
+      $BB cp -f /tmp/own/desc-patched.gz /proc/1/root/nvram/appstore/desc-patched.gz 2>/dev/null
     fi
     $BB sh "$DATA/pocarm.sh" "$BB" arm
   else
     echo "!! persistence: could not stage gated BBC Sounds package"
   fi
 fi
+# The descriptor cache is NOT overwritten here: store setup.sh patches the
+# live /nvram/desc_cache.json.gz on the fly (only the 581836 record's
+# sha256/sz are changed to the installed gated zip), so it stays compatible
+# with whatever catalog version the device currently has.
 
 # PC IP: env override, then what root_patch.py left at /nvram/tmp/pc_ip, then
 # the DNS server we were handed (the PC while the hijack is up).

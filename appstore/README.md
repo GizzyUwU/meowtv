@@ -24,6 +24,7 @@ on your phone/PC or from the store channel on the TV.
     patchonly.sh      device script: patch libSecurity, start the store
     restore.sh        full PC-side chain: harness -> root -> patch -> install
     deploy.sh         bundle store/ (incl. reghelper + selector channel) and run restore.sh
+    push.sh           PC CLI: push a package (file or URL), list/status, backup/restore
     reset.sh          reset the device to the stock state via the store self-update API
     reset-device.sh   device-side script shipped by reset.sh
     reghelper.sh      build store/tools/reghelper.zip (registry helper channel)
@@ -47,8 +48,56 @@ It also rebuilds the gated BBC Sounds 581836 persistence package
 (`webview/tools/build_pkg.py`) and uploads it with the matching desc cache;
 `patchonly.sh` stages `/nvram/plugins/581836.zip` + `/nvram/desc_cache.json.gz`
 and arms `persist:/poc_local`, so after the next reboot opening BBC Sounds
-re-roots the device PC-free (store daemon + TV channel restored).
+re-roots the device PC-free (store daemon + TV channel restored).  On every
+root cycle the store's `setup.sh` (`match_desc_cache`) patches the device's
+CURRENT `/nvram/desc_cache.json.gz` in place: only the 581836 record's
+`sha256`/`sz` are changed to the gated zip, all other fields and records
+(including the catalog version) are kept, so it stays compatible with newer
+catalog updates.  `desc-patched.gz` in the bundle is only the fallback seed
+when desc_cache is missing.  With the matching record the device reports no
+plugin update, so the boot sync never fetches the catalog.  This is fully
+on-device - no DNS hijack, DNS blocking, or fw.* flags involved.
 `BUNDLE_ONLY=1 ./deploy.sh` builds the bundle without running the chain.
+
+### PC CLI (`push.sh`)
+
+With the store daemon running, `push.sh` does the common web-UI actions from
+the PC.  The token comes from `--token`/`STORE_TOKEN`, else devweb `:80`
+(digest `rokudev:rokudev`) `/nvram/appstore/token`, else the newest
+`/tmp/restore.*/root.log`:
+
+    ./push.sh app.zip                       # upload a package to the library
+    ./push.sh https://host/app.zip          # download on the PC (curl), then upload
+    ./push.sh list                          # library packages + flags
+    ./push.sh status                        # active app, free space, version
+    ./push.sh backup [out.zip]              # export library + app data snapshots
+    ./push.sh restore backup.zip            # restore packages + snapshots
+    ./push.sh --device <device-ip> --port 18080 --token <tok> ...
+    # env: DEVICE_IP, STORE_PORT (default 18080), STORE_TOKEN
+
+The same backup/restore is in the web UI (**Backup** card: Export backup /
+Restore backup) and packages can be added from an `http://` URL in the **Add
+package** card (the device busybox `wget` has no TLS, so `https://` URLs go
+through `push.sh` on the PC).  A backup zip holds `backup.json`,
+`library/<pkg>`, `data/<pkg>/registry.json`, `devlib.name` and `store.conf`;
+`restore` never touches the device's token or PIN.
+
+### Chain success detection (`restore.sh`)
+
+The old PC wait grepped `RECON-DONE` in root.log for 180s, but a factory-reset
+chain takes ~2-4 min (patch6 sleep 22s -> store setup -> dev-installer flags +
+Application restart -> devweb -> TV channel install), so `setup.sh` gave up
+right before the store came up and reported failure on a working device.
+`restore.sh` now streams the device output (root_patch.py emits lines as they
+arrive) and polls the device: **success = store daemon answers on `:18080`
+AND device `setup.sh` reached its final `=== RECON-DONE` line with no channel
+install failure** (`CHAIN_TIMEOUT`, default 480s).  A mid-chain sandbox
+teardown (the dev install closes the chain app) is handled by matching the
+`== setup run <id>` marker streamed in root.log against devweb's
+`/nvram/appstore/run/setup.log`, so a stale log from an earlier run is never
+trusted.  `setup.sh` then polls `:18080` briefly and prints the store URL,
+token (live via devweb, else root.log) and persistence status, or the device
+logs on failure.
 
 ### Persisted device (gated BBC Sounds already staged)
 
@@ -56,12 +105,13 @@ When `persist:/poc_local=1`, BBC Sounds loads its LOCAL `poc.html` and the PC
 dev bridge can never come up, so the PC cannot push files until the device
 re-roots itself.  `restore.sh` (and therefore `./setup.sh`) detects this: if
 the bridge does not answer, it waits for the device's own PC-free chain to
-bring up the dev-web mongoose on `:80` (digest `rokudev:rokudev`), reads the
-store token from `/nvram/appstore/token` through it, prints the store URL,
-token and `setup.log`/`install.log` tails, and exits 0 instead of hanging.
-The wait retries up to 4 times: it waits for ECP to come back, polls devweb,
-and relaunches channel 581836 whenever it is not foreground (the chain
-occasionally trips the device watchdog, which reboots it).
+finish (same success check: store daemon on `:18080` + `setup.log` done
+marker) and relaunches channel 581836 whenever the chain has not reached the
+store yet and the channel is not foreground (e.g. after the watchdog reboot
+the chain occasionally trips).  On success it reads the store token from
+`/nvram/appstore/token` through devweb, prints the store URL, token and
+`setup.log`/`install.log` tails, and exits 0; otherwise it prints the device
+logs and exits 1.
 The device chain runs `patchonly.sh` -> `setup.sh` -> `devweb.sh` ->
 `install_store.sh` (see `store/README.md` "Device-side pitfalls" for the
 htpasswd/SIGKILL/no-wget-T/setsid/PATH fixes that make this work after a

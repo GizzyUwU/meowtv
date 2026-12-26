@@ -34,6 +34,46 @@ done
 TMPD=$(mktemp -d /tmp/reset.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 
+# desc-orig.gz's 581836 record can be older than 581836-stock.zip (e.g. record
+# sha 0d481419../sz 1121200 vs the zip's 290d2f84../1146880).  With a
+# mismatched desc cache the boot-time plugin sync sees invalid_cache and tries
+# to re-download from channels.roku.com; the stick has no RTC and boots at the
+# rootfs timestamp (Oct 28 2026), before channels.roku.com's TLS cert is valid
+# (notBefore Dec 7 2026), so the download fails and the device drops into
+# guided setup.  Patch the record's sha256/sz to the stock zip's (same trick
+# build_pkg.py does for the gated package) so the sync keeps the stock zip
+# without any network download.
+DESC_STOCK="$TMPD/desc-stock.gz"
+python3 - "$SQ/581836-stock.zip" "$SQ/desc-orig.gz" "$DESC_STOCK" <<'PY'
+import gzip, hashlib, json, os, sys
+stock, orig, out = sys.argv[1:4]
+sha = hashlib.sha256(open(stock, "rb").read()).hexdigest()
+sz = str(os.path.getsize(stock))
+raw = gzip.open(orig, "rb").read().decode()
+def find_rec(obj):
+    vals = obj if isinstance(obj, list) else obj.values()
+    for v in vals:
+        if isinstance(v, dict) and str(v.get("id")) == "581836":
+            return v.get("app") if isinstance(v.get("app"), dict) else v
+    return None
+t = find_rec(json.loads(raw))
+if t is None:
+    sys.exit("581836 record not found in %s" % orig)
+old_sha, old_sz = str(t.get("sha256")), str(t.get("sz"))
+if old_sha and old_sha != sha:
+    raw = raw.replace('"%s"' % old_sha, '"%s"' % sha, 1)
+if old_sz and old_sz != sz:
+    i = raw.find('"sz" : "%s"' % old_sz)
+    if i >= 0:
+        raw = raw[:i] + '"sz" : "%s"' % sz + raw[i + len('"sz" : "%s"' % old_sz):]
+got = find_rec(json.loads(raw))
+if not got or got.get("sha256") != sha or got.get("sz") != sz:
+    sys.exit("stock desc patch did not stick")
+with open(out, "wb") as f:
+    f.write(gzip.compress(raw.encode()))
+print("== stock desc patched: sha256 %s.. sz %s (was %s.. / %s)" % (sha[:8], sz, old_sha[:8], old_sz))
+PY
+
 # Cleaned BBC Sounds persist image: fetch the live image through devweb
 # mongoose (if up) and strip poc_local + chain markers offline.
 IMG=""
@@ -56,7 +96,7 @@ fi
 
 BUNDLE="$TMPD/reset-bundle.zip"
 python3 - "$BUNDLE" "$AP/reset-device.sh" "$SQ/581836-stock.zip" \
-         "$SQ/desc-orig.gz" "$IMG" <<'PY'
+         "$DESC_STOCK" "$IMG" <<'PY'
 import os, sys, zipfile
 out, devsh, stock, desc, img = sys.argv[1:6]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:

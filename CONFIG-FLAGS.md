@@ -161,23 +161,90 @@ Verified empirically, not just statically:
 
 ## What this audit means for the persistence goal
 
-1. Flag-based persistence is dead: no on-device store for fw.* flags, and
-   the boot sync runs before any root session exists to re-set them.
+Superseded by the 2026-12-26 update below (the webview-cache idea in items
+4-5 was debunked on 2026-12-24; the gated package + matching descriptor
+cache is the on-device persistence path).
+
+1. The fw.* flags are NOT needed for persistence: the gated BBC Sounds
+   package survives the boot sync on its own when the descriptor cache
+   record matches the installed zip (see below).
 2. Every persistent boot hook (debug overlay, autostart, aq/pq USB) is
    `dev=1`-gated - rejected by the brick-risk constraint.
-3. The dnsmasq/upstream path is regenerated per boot - no persistent DNS
-   blackhole without the overlay.
-4. What DOES survive reboot and is ours: the **webview HTTP cache** (backed
-   by the app's persist: storage). Proven 2026-12-24: the console exploit
-   page restored from cache and its bridge came alive ~30 s after a relaunch,
-   with no /tap/sounds fetch logged. The drop shell connects to the PC by raw
-   IP (<pc-ip>:4466) - no DNS involved.
-5. Therefore the persistence design that needs no DNS hijack: get a
-   self-contained auto-running exploit page (inline harness+root JS, drop
-   shell by raw IP) into the webview cache once (one-time, while the hijack
-   is still available), after which every reboot + channel launch restores it
-   and re-roots with the PC only listening. The gated-package swap and the
-   catalog sync fight become unnecessary.
+3. The dnsmasq/upstream path is regenerated per boot - there is no persistent
+   DNS blackhole on device, and persistence must NOT depend on one.
+4. What DOES survive reboot and is ours: the gated BBC Sounds 581836 package
+   (with `persist:/poc_local=1`) plus the matching `/nvram/desc_cache.json.gz`
+   and `/nvram/appstore/desc-patched.gz` copy. No DNS hijack or DNS blocking
+   is required at boot.
+
+## 2026-12-26 update: override store vs ServiceConfig.json (verified live)
+
+The earlier "no on-device store for fw.* flags" conclusion was about the
+wrong file. The facts, re-verified on the NowTV (<device-ip>):
+
+- **`/nvram/ServiceConfig.json` is the cloud ConfigV2 cache, NOT the
+  ConfigService override store.** Writing `fw.channels.force-keep-list` /
+  `fs.system.desc-cache-idle-sync` into its `"config"` dict does nothing to
+  ConfigService. It is also useless as a cleanup target: at boot the device
+  refreshes the cloud config and puts those keys back.
+- **The real persistent override store is the `ConfigServer/Overrides` row
+  in `/nvram/system.conf.db` (plain store, base64 JSON).** `ConfigService -so
+  <key>=<value>` writes it; Application's ConfigService init reads it at boot
+  (libConfiguration `Attribute 0x84`). Verified live: `-so
+  fw.channels.force-keep-list=581836` was still in `ConfigService -lo` after
+  a reboot. It is cleaned again with `ConfigService -ro` + re-setting the two
+  SWUP flags (setup.sh does this if it ever sees the key).
+- `/nvram/CSOverride.json` and `/nvram/config_service/SafeModeOverride.json`
+  are watched by libSystemConfigServiceUpdates, but in the live test a
+  CSOverride.json that existed before boot was NOT applied at boot
+  (`ConfigService -lo` did not show it). Do not use it for boot persistence.
+- `system.conf.persist.db` raw rows are never scanned for fw.* overrides, and
+  `Cfg/MigrationChecksum` is only a legacy text-migration marker - not an
+  adoption gate.
+
+### Persistence mechanism that is actually used (on-device, no DNS)
+
+1. `webview/tools/build_pkg.py` builds the gated 581836 package keeping the
+   stock manifest version and TLV checksum, plus a fallback seed
+   `desc-patched.gz` (the old `desc-orig.gz` snapshot with the 581836 record's
+   `sha256`/`sz` set to the gated zip).  The seed is ONLY used when
+   `/nvram/desc_cache.json.gz` is missing.
+2. `appstore/patchonly.sh` stages `/nvram/plugins/581836.zip` and keeps the
+   seed in `/nvram/appstore/desc-patched.gz`; it does NOT overwrite the live
+   descriptor cache.  `persist:/poc_local=1` is armed.
+3. **On the fly:** `appstore/store/setup.sh` (`match_desc_cache`) reads the
+   device's CURRENT `/nvram/desc_cache.json.gz`, keeps every record and every
+   field (catalog version `cv`, `v`, config hash, other channels) as the
+   device has them, and rewrites ONLY the 581836 record's `sha256`/`sz` to the
+   installed gated zip.  This keeps the descriptor cache compatible with
+   newer catalog updates instead of reverting it to an old build-time
+   snapshot.  It runs on every root cycle (PC-driven and PC-free); when the
+   record already matches it is a no-op, and the regenerated cache is also
+   saved as the `/nvram/appstore/desc-patched.gz` seed.
+4. At boot the device builds its plugin status from the descriptor cache and
+   sends it to the UDC cloud.  With the 581836 record at the device's current
+   catalog version and its `sha256`/`sz` equal to the installed gated zip,
+   the cloud answers "No plugins update" -> the boot sync never fetches
+   `channels.roku.com` and never re-downloads stock.  The launch-time checksum
+   check also passes (record sha/sz == zip).
+5. Verified across reboots with normal DNS (dnslog only intercepting the BBC
+   host, catalog DNS reachable), with the ServiceConfig flags removed and no
+   override set: zero `channels.roku.com` queries from the device at boot,
+   gated zip and desc cache unchanged, BBC Sounds loads the local poc.html
+   and runs the PC-free chain (store + dev channel restored).  Also verified
+   on device that a new gated zip with a different sha256/sz is matched by
+   patching the live desc cache on the fly (only sha256/sz change; `cv` kept).
+
+Caveat: if Roku publishes a new BBC Sounds version, the cloud plugin status
+differs from the device's descriptor cache and a boot sync may still refresh
+the catalog once.  Once the device has the new descriptor cache, the next
+root cycle patches its 581836 sha/sz to the gated zip so following boots keep
+it; if the gated package itself was replaced, re-stage it with
+`./appstore/deploy.sh` or a store bundle.  No flag is involved in either
+direction.
+
+**Rule:** persistence must work fully on device. Never make it depend on the
+PC DNS hijack, on blocking `channels.roku.com`, or on fw.* flags.
 
 ## dev=1 (2026-12-24, 03:30)
 

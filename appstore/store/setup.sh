@@ -66,6 +66,13 @@ kill_pidfile() {
     fi
 }
 step "setup start"
+# Unique per-run id: the PC (appstore/restore.sh) reads it from the streamed
+# root log to prove that devweb's /nvram/appstore/run/setup.log belongs to
+# this run when the root shell stream dies mid-chain (the dev install closes
+# the chain app and tears down the plugin sandbox).
+RUNID=$("$BB" hexdump -n 8 -v -e '/1 "%02x"' /dev/urandom 2>/dev/null)
+[ -n "$RUNID" ] || RUNID="$$-$("$BB" cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+echo "== setup run $RUNID"
 
 # --- keep the exploit's /nvram footprint small ------------------------------
 # /nvram is shared with the stock channel packages (~80% used).  Prune
@@ -161,6 +168,19 @@ if [ -f "$DATA/hbmon.sh" ]; then
     echo $! > "$RUN/hb.pid" 2>/dev/null
 fi
 
+# Remove any fw.channels.force-keep-list override an earlier build wrote: it is
+# not what keeps the gated package (the matching desc cache is), and fw.*
+# flags are not a persistence mechanism we rely on.  -ro clears all overrides;
+# the BLOCK_UPDATES block below re-adds the two SWUP flags right after.
+if [ -x "$REAL/bin/ConfigService" ]; then
+    case "$("$BB" chroot "$REAL" /bin/ConfigService -lo 2>&1)" in
+        *fw.channels.force-keep-list*)
+            "$BB" chroot "$REAL" /bin/ConfigService -ro 2>/dev/null
+            echo "== config overrides: removed legacy force-keep-list"
+            ;;
+    esac
+fi
+
 # Block software updates with persistent ConfigService overrides.  /etc/hosts
 # lives on the RAM-backed rootfs and would not survive a reboot; the config DB
 # is in /nvram.  BLOCK_UPDATES=0 in store.conf re-enables updates.
@@ -234,6 +254,128 @@ apply_boot_app() {
     "$BB" rm -f "$tmp" 2>/dev/null
 }
 apply_boot_app
+
+# --- on-device persistence: keep the staged 581836 across boots --------------
+# No PC/DNS dependency: the gated package survives the boot sync by itself.
+# The descriptor cache is patched ON DEVICE from the device's CURRENT
+# /nvram/desc_cache.json.gz: every record is kept as-is and only the 581836
+# record's sha256/sz is changed to the installed gated zip.  Keeping the
+# device's current cache (instead of overwriting it with the build-time
+# desc-patched.gz, which is a snapshot of an older catalog) keeps the plugin
+# status reported to UDC current, so a newer catalog version does not trigger
+# a sync that replaces the gated package.  desc-patched.gz in $DATA is only
+# the fallback seed for when desc_cache.json.gz is missing.  No DNS hijack
+# and no fw.* flags are involved.
+if [ -f "$REAL/nvram/CSOverride.json" ] &&
+   "$BB" grep -q '"fw.channels.force-keep-list"' "$REAL/nvram/CSOverride.json" 2>/dev/null; then
+    "$BB" rm -f "$REAL/nvram/CSOverride.json" 2>/dev/null
+fi
+
+match_desc_cache() {
+    zipf=$REAL/nvram/plugins/581836.zip
+    dcf=$REAL/nvram/desc_cache.json.gz
+    seed=$DATA/desc-patched.gz
+    [ -f "$zipf" ] || return 0
+    sha=$("$BB" sha256sum "$zipf" 2>/dev/null | "$BB" cut -d' ' -f1)
+    sz=$("$BB" wc -c < "$zipf" 2>/dev/null | "$BB" tr -d ' \t')
+    if [ -z "$sha" ] || [ -z "$sz" ]; then
+        echo "!! desc: cannot hash 581836.zip"
+        return 0
+    fi
+    j=$RUN/desc.json
+    jn=$RUN/desc.new.json
+    gz=$RUN/desc.new.gz
+    base=""
+    if [ -f "$dcf" ] && "$BB" gzip -dc "$dcf" > "$j" 2>/dev/null && [ -s "$j" ]; then
+        base=$dcf
+    elif [ -f "$seed" ] && "$BB" gzip -dc "$seed" > "$j" 2>/dev/null && [ -s "$j" ]; then
+        base=$seed
+    else
+        echo "== desc: no usable desc_cache.json.gz or seed"
+        "$BB" rm -f "$j" 2>/dev/null
+        return 0
+    fi
+    "$BB" awk -v sha="$sha" -v sz="$sz" '
+        function patch(rec,   r) {
+            r = rec
+            sub(/"sha256"[ \t]*:[ \t]*"[0-9a-fA-F]*"/, "\"sha256\" : \"" sha "\"", r)
+            sub(/"sz"[ \t]*:[ \t]*"[0-9]*"/, "\"sz\" : \"" sz "\"", r)
+            return r
+        }
+        BEGIN { inrec = 0; rec = ""; nrec = 0 }
+        {
+            line = $0
+            if (!inrec) {
+                if (line == "{") { inrec = 1; rec = line "\n"; next }
+                print line; next
+            }
+            rec = rec line "\n"
+            if (line == "}") {
+                inrec = 0
+                if (rec ~ /"id"[ \t]*:[ \t]*"581836"/) { rec = patch(rec); nrec++ }
+                printf "%s", rec
+                rec = ""
+                next
+            }
+        }
+        END {
+            if (inrec) printf "%s", rec
+            if (nrec == 0) exit 3
+        }
+    ' "$j" > "$jn" 2>/dev/null
+    rc=$?
+    if [ "$rc" != 0 ] ||
+       ! "$BB" grep -q "\"sha256\" : \"$sha\"" "$jn" 2>/dev/null ||
+       ! "$BB" grep -q "\"sz\" : \"$sz\"" "$jn" 2>/dev/null; then
+        echo "!! desc: 581836 record not patchable in $base"
+        "$BB" rm -f "$j" "$jn" "$gz" 2>/dev/null
+        return 0
+    fi
+    sha8=$("$BB" printf '%s' "$sha" | "$BB" cut -c1-8)
+    # Compare with newlines removed: the device's JSON has no trailing newline
+    # while awk adds one, so a plain cmp would rewrite the cache every run.
+    "$BB" tr -d '\n' < "$j" > "$j.n1" 2>/dev/null
+    "$BB" tr -d '\n' < "$jn" > "$j.n2" 2>/dev/null
+    if [ "$base" = "$dcf" ] && "$BB" cmp -s "$j.n1" "$j.n2" 2>/dev/null; then
+        # already matching: leave the live cache untouched, keep the seed current
+        "$BB" cmp -s "$dcf" "$seed" 2>/dev/null || "$BB" cp -f "$dcf" "$seed" 2>/dev/null
+    else
+        "$BB" gzip -c "$jn" > "$gz" 2>/dev/null
+        if [ -s "$gz" ]; then
+            "$BB" cat "$gz" > "$dcf.new" 2>/dev/null &&
+                "$BB" mv -f "$dcf.new" "$dcf" 2>/dev/null &&
+                echo "== persistence: desc cache matched to gated 581836 on the fly (sha256 ${sha8}.. sz $sz)"
+            "$BB" cp -f "$gz" "$seed" 2>/dev/null
+        else
+            echo "!! desc: gzip failed"
+        fi
+    fi
+    "$BB" rm -f "$j" "$jn" "$j.n1" "$j.n2" "$gz" "$dcf.new" 2>/dev/null
+}
+
+# Store-bundle persistence update: when the store bundle shipped a new gated
+# 581836 package (581836-gated.zip + desc-patched.gz next to setup.sh), install
+# it now so the next boot mounts the updated wrapper (the same files the
+# PC-driven chain stages from /tmp/own via patchonly.sh).
+stage_gated_package() {
+    gp=$DATA/581836-gated.zip
+    [ -f "$gp" ] || return 0
+    if ! "$BB" cmp -s "$gp" "$REAL/nvram/plugins/581836.zip" 2>/dev/null; then
+        "$BB" cp -f "$gp" "$REAL/nvram/plugins/581836.zip" && \
+            echo "== persistence: staged gated BBC Sounds package"
+    fi
+    # Only arm poc_local once the installed zip is this package.  The desc
+    # cache is patched on the fly by match_desc_cache below.
+    if "$BB" cmp -s "$gp" "$REAL/nvram/plugins/581836.zip" 2>/dev/null; then
+        if [ -f "$DATA/pocarm.sh" ]; then
+            "$BB" sh "$DATA/pocarm.sh" "$BB" arm 2>/dev/null
+        fi
+    fi
+    # Keep $DATA/desc-patched.gz as the fallback seed for patchonly.sh.
+    "$BB" rm -f "$gp" 2>/dev/null
+}
+stage_gated_package
+match_desc_cache
 
 echo "== store setup: $DATA (runtime /tmp/appstore in real root)"
 "$BB" mkdir -p "$DATA/bin" "$DATA/library" "$DATA/www" "$RT/bin" "$RT/run"

@@ -77,6 +77,12 @@ and are never copied to /tmp.
     POST /cgi-bin/api/slot_install?name=<pkg>&slot=<id>&t=...  (&launch=0)
     POST /cgi-bin/api/slot_launch?slot=<id>&t=...
     POST /cgi-bin/api/slot_release?slot=<id>&t=...
+    GET  /cgi-bin/api/backup_list?t=...             (files in a full backup)
+    GET  /cgi-bin/api/file?path=<backup_list path>&t=...  (download one backup file)
+    POST /cgi-bin/api/restore?t=...                 (raw backup zip: library +
+                                                    snapshots + devlib.name)
+    GET  /cgi-bin/api/fetch?b64=<base64url url>&name=<pkg>&t=...
+                                                    (device downloads http:// URL)
 
 Loopback is NOT blanket-trusted: a sideloaded app runs on this device and can
 call `127.0.0.1:18080` too. Only the actions the on-TV store channel and the
@@ -85,8 +91,9 @@ registry helper need are allowed from loopback without a token (`apps`,
 `launch`, `launch_lib`, `launch_channel`, `helper_job`, `helper_snapshot`,
 `helper_report`). Everything else (`upload`, `selfupdate`, `install`,
 `install_lib`, `helper_install`, `helper_job_set`, `slot_*`, `status`,
-`uilog`, ...) requires the persistent token even from loopback; the root
-scripts (`switchapp.sh`, `install_store.sh`) read it from `/nvram/appstore/token`.
+`uilog`, `backup_list`, `file`, `restore`, `fetch`, ...) requires the
+persistent token even from loopback; the root scripts (`switchapp.sh`,
+`install_store.sh`) read it from `/nvram/appstore/token`.
 The PIN is accepted only from non-loopback clients (the LAN web UI), so a
 local app cannot set a PIN and reuse it as a token. `helper_snapshot` and
 `helper_report` only answer for the app named in the current `helper.job`.
@@ -103,6 +110,31 @@ installed in the single Roku sideload slot) and `icon` (an extracted poster is
 cached in `/nvram/appstore/icons`). `status` adds `active_title` and
 `active_package`, read from ECP plus `/nvram/incoming/dev.zip.metadata.json`,
 and `store_version` (bumped when the web UI/API changes).
+
+### Backup, restore and URL install
+
+- **Backup** (web UI *Backup* card, or `appstore/push.sh backup`): `backup_list`
+  returns `library/<pkg>`, `data/<pkg>/registry.json`, `devlib.name` and
+  `store.conf`; `file?path=` serves each one (attachment header, path
+  allowlisted, token required because snapshots hold other apps' registry
+  data).  The web UI builds the zip in the browser with a small store-method
+  ZIP writer (the device busybox has no `zip` applet); `push.sh` uses Python's
+  `zipfile`.  `token`/`pin` are never included.
+- **Restore** (`POST /cgi-bin/api/restore`, web UI or `push.sh restore`): a
+  backup zip's `library/*.zip|*.pkg` (must start with `PK`) replaces/adds
+  packages and drops their cached icons; `data/<pkg>/registry.json` is copied
+  only for packages present in the library; `devlib.name` is kept when its
+  package exists.  `store.conf`, token and PIN stay as on the device.  Zip
+  entries are extracted with busybox `unzip` (which strips leading `../`);
+  only the backup paths above are read from the temp dir.
+- **Install from URL** (`GET /cgi-bin/api/fetch?b64=...&name=...`, web UI *Add
+  package*): the URL travels base64url-encoded so query encoding cannot
+  mangle it; the device downloads it with busybox `wget` and validates it like
+  an upload (zip magic, store-bundle rejection, free-space check).  **The
+  device busybox wget has no TLS**, so only `http://` works on the device;
+  `https://` URLs get a clear error pointing at `appstore/push.sh <url>`,
+  which downloads with PC curl and uploads.  The web UI also rejects `https://`
+  client-side with the same hint.
 
 ### Delete
 
@@ -227,6 +259,18 @@ several traps that broke the persisted reroot repeatedly:
   ConfigServer's exit flush cannot clobber the DB; stop Application with the
   `/tmp/restart-application` marker so autostart relaunches it, then re-run
   patch6 on the new pid.
+- **Chain timing / PC success check**: a factory-reset chain takes ~2-4 min
+  (patch6 22s sleep, store setup, dev-installer flags + Application restart,
+  devweb, channel install), so the PC must not time out early.  `setup.sh`
+  prints `== setup run <id>` (random per run) at the start; `root_patch.py`
+  streams the device output into the PC root.log, and `appstore/restore.sh`
+  treats the run as successful only when the store daemon answers on `:18080`
+  AND device `setup.sh` printed its final `=== RECON-DONE` (in root.log, or in
+  devweb's `setup.log` when the log carries the same run id - the root shell
+  stream can die mid-chain when the dev install closes the chain app).  A
+  stale `setup.log` from an earlier run has a different run id and is ignored.
+  Do not reintroduce a fixed 180s RECON-DONE grep: it gave up right before the
+  store came up and made `./setup.sh` report failure on a working device.
 
 ## Deploy
 
@@ -250,7 +294,20 @@ deploy also stages the gated
 BBC Sounds persistence package (`/nvram/plugins/581836.zip` +
 `/nvram/desc_cache.json.gz`) and arms `persist:/poc_local`, so after a reboot
 opening BBC Sounds runs the PC-free launcher, which re-runs `patchonly.sh` and
-`setup.sh` to start the daemon and reinstall the TV channel.  Without that
+`setup.sh` to start the daemon and reinstall the TV channel.  On every root
+cycle `setup.sh` (`match_desc_cache`) generates the patched descriptor cache
+ON THE FLY from the device's CURRENT `/nvram/desc_cache.json.gz`: it changes
+only the 581836 record's `sha256`/`sz` to the installed gated zip, keeping
+every other field and record (including the catalog version), so newer
+catalog updates are not reverted to an old snapshot.  `desc-patched.gz` in
+`/nvram/appstore/` is only the fallback seed used when desc_cache is missing.
+That matching record is the whole persistence mechanism: at boot the device
+reports the same plugin status to the cloud ("No plugins update"), so the
+boot sync never fetches `channels.roku.com` and the gated zip survives.  No
+DNS hijack, no DNS blocking and no fw.* flags are needed.
+`setup.sh` does not write flags to `ServiceConfig.json` (that file is the
+cloud config cache, not the override store); it only removes a leftover
+`fw.channels.force-keep-list` override from older builds.  Without that
 package, a plain reboot needs a new root cycle (`restore.sh` without a
 package) to start the daemon again from the files already in `/nvram`.
 

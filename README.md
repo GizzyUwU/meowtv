@@ -37,6 +37,32 @@ the PC-free chain).  The full root-cause write-up and a do-not-regress
 checklist are in `HANDOFF.md` ("Persisted-device chain") and
 `appstore/store/README.md` ("Device-side pitfalls").
 
+Persistence is entirely on-device and does **not** need the DNS hijack or a
+blocked catalog: on every root cycle `appstore/store/setup.sh` patches the
+device's current `/nvram/desc_cache.json.gz` in place, changing only the
+581836 record's `sha256`/`sz` to the gated zip (all other records/fields,
+including the catalog version, are kept), so the device reports no plugin
+update at boot and the boot sync never fetches `channels.roku.com`. See `CONFIG-FLAGS.md` ("2026-12-26 update") and
+`NOTES.md` ("Session 2026-12-26 ~13:00-14:10"). Do not rely on fw.* flags
+for persistence.
+
+## Store CLI and backups
+
+With the store daemon running, `appstore/push.sh` pushes packages from the PC
+(a local zip or a URL - URLs are downloaded on the PC with curl, so https
+works), lists/checks the store, and exports/restores a full backup:
+
+    ./appstore/push.sh app.zip          # upload to the store library
+    ./appstore/push.sh <url>            # download on the PC, then upload
+    ./appstore/push.sh list | status
+    ./appstore/push.sh backup [out.zip] # library + app data snapshots
+    ./appstore/push.sh restore out.zip
+
+The web UI has the same Backup card (Export backup / Restore backup) and an
+Install-from-URL box in Add package (device-side `http://` only; the device
+busybox has no TLS).  See `appstore/README.md` ("PC CLI") and
+`appstore/store/README.md` ("Backup, restore and URL install").
+
 ## Config
 
 `config.jsonc` at the workspace root is the single config for all subfolders:

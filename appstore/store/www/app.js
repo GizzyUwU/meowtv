@@ -46,6 +46,7 @@ function unlock() {
   $('lib').classList.remove('hidden');
   $('up').classList.remove('hidden');
   $('selfup').classList.remove('hidden');
+  $('backup').classList.remove('hidden');
   refresh();
   pollStatus();
 }
@@ -56,6 +57,7 @@ function lock() {
   $('lib').classList.add('hidden');
   $('up').classList.add('hidden');
   $('selfup').classList.add('hidden');
+  $('backup').classList.add('hidden');
   $('auth').classList.remove('hidden');
   $('token').focus();
 }
@@ -238,6 +240,179 @@ $('send').onclick = () => {
     $('send').disabled = false;
     $('progress').classList.add('hidden');
     toast('Upload failed', 'bad');
+  };
+  xhr.send(f);
+};
+
+// ---------------------------------------------------------- install by URL --
+function b64url(s) {
+  const bytes = new TextEncoder().encode(s);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+$('fetch').onclick = async () => {
+  const url = $('url').value.trim();
+  if (!/^https?:\/\//i.test(url)) { toast('Enter an http:// or https:// URL', 'bad'); return; }
+  if (/^https:\/\//i.test(url)) {
+    toast('The device can only download http:// URLs. For https:// use ./appstore/push.sh <url> on the PC.', 'bad');
+    return;
+  }
+  let name = '';
+  try { name = decodeURIComponent(new URL(url).pathname.split('/').pop() || ''); } catch (e) {}
+  name = name.replace(/[^A-Za-z0-9._-]/g, '_');
+  if (!/\.(zip|pkg)$/i.test(name)) name = (name || 'package') + '.zip';
+  busy = true;
+  $('fetch').disabled = true;
+  toast(`Fetching ${name} on the device\u2026`);
+  try {
+    const j = await api('fetch', { name, b64: b64url(url) });
+    toast(`Added ${j.name || name} (${fmtSize(j.size)}) to the library`, 'good');
+    $('url').value = '';
+    refresh();
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    busy = false;
+    $('fetch').disabled = false;
+  }
+};
+
+// ---------------------------------------------------------------- backup --
+// Minimal store-method ZIP writer: packages are already compressed zips, so
+// no deflate is needed (works offline, no libraries).
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(u8) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function makeZip(files) { // files: [{ name, data: Uint8Array }]
+  const enc = new TextEncoder();
+  const parts = [];
+  const central = [];
+  const dosTime = 0;
+  const dosDate = ((2020 - 1980) << 9) | (1 << 5) | 1;
+  let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name);
+    const data = f.data;
+    const crc = crc32(data);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true);
+    lh.setUint16(4, 20, true);
+    lh.setUint16(6, 0x0800, true);
+    lh.setUint16(8, 0, true);
+    lh.setUint16(10, dosTime, true);
+    lh.setUint16(12, dosDate, true);
+    lh.setUint32(14, crc, true);
+    lh.setUint32(18, data.length, true);
+    lh.setUint32(22, data.length, true);
+    lh.setUint16(26, name.length, true);
+    lh.setUint16(28, 0, true);
+    parts.push(new Uint8Array(lh.buffer), name, data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true);
+    ch.setUint16(4, 20, true);
+    ch.setUint16(6, 20, true);
+    ch.setUint16(8, 0x0800, true);
+    ch.setUint16(10, 0, true);
+    ch.setUint16(12, dosTime, true);
+    ch.setUint16(14, dosDate, true);
+    ch.setUint32(16, crc, true);
+    ch.setUint32(20, data.length, true);
+    ch.setUint32(24, data.length, true);
+    ch.setUint16(28, name.length, true);
+    ch.setUint16(30, 0, true);
+    ch.setUint16(32, 0, true);
+    ch.setUint16(34, 0, true);
+    ch.setUint16(36, 0, true);
+    ch.setUint32(38, 0, true);
+    ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + data.length;
+  }
+  const cdSize = central.reduce((n, p) => n + p.length, 0);
+  const eocd = new DataView(new ArrayBuffer(22));
+  eocd.setUint32(0, 0x06054b50, true);
+  eocd.setUint16(8, files.length, true);
+  eocd.setUint16(10, files.length, true);
+  eocd.setUint32(12, cdSize, true);
+  eocd.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(eocd.buffer)], { type: 'application/zip' });
+}
+
+$('backupGet').onclick = async () => {
+  busy = true;
+  $('backupGet').disabled = true;
+  toast('Preparing backup\u2026');
+  try {
+    const list = await api('backup_list');
+    const files = [];
+    for (const f of list.files || []) {
+      // The device API does not URL-decode query values: pass the backup path
+      // raw (backup_list paths are restricted to [A-Za-z0-9._-/]).
+      const r = await fetch(`cgi-bin/api/file?t=${encodeURIComponent(token)}&path=${f.path}`);
+      if (!r.headers.get('Content-Disposition')) {
+        let j = {};
+        try { j = await r.json(); } catch (e) {}
+        throw new Error(j.error || `could not fetch ${f.path}`);
+      }
+      files.push({ name: f.path, data: new Uint8Array(await r.arrayBuffer()) });
+    }
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 13);
+    const blob = makeZip(files);
+    const a = document.createElement('a');
+    const href = URL.createObjectURL(blob);
+    a.href = href;
+    a.download = `gizzy-store-backup-${stamp}.zip`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 10000);
+    toast(`Exported ${files.length} file(s) (${fmtSize(blob.size)})`, 'good');
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    busy = false;
+    $('backupGet').disabled = false;
+  }
+};
+
+$('backupSend').onclick = () => {
+  const f = $('backupFile').files[0];
+  if (!f) { toast('Pick a backup zip first', 'bad'); return; }
+  if (!confirm('Restore this backup? Matching packages and saved data in the library are replaced.')) return;
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', apiUrl('restore'));
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  $('backupSend').disabled = true;
+  xhr.onload = () => {
+    $('backupSend').disabled = false;
+    let j = {};
+    try { j = JSON.parse(xhr.responseText); } catch (e) {}
+    if (j.ok) {
+      toast(`Restored ${j.packages} package(s) and ${j.snapshots} data snapshot(s)`, 'good');
+      $('backupFile').value = '';
+      refresh();
+    } else {
+      toast(j.error || `Restore failed (${xhr.status})`, 'bad');
+    }
+  };
+  xhr.onerror = () => {
+    $('backupSend').disabled = false;
+    toast('Restore failed', 'bad');
   };
   xhr.send(f);
 };

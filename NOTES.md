@@ -1765,3 +1765,103 @@ Verified end to end (reboot test, 2026-12-25 ~14:55):
   (do not call api/install just to probe when the store is already mounted).
 - Note: get_or_install check is dev.status + mount; /query/apps still never
   lists id="dev".
+
+## Session 2026-12-26 ~13:00-14:10: ON-DEVICE PERSISTENCE (no flags, no DNS)
+
+User rejected the previous session's ServiceConfig.json flag write ("those
+flags dont do shit") and asked for persistence that works fully on device
+without depending on DNS. Root cause of the confusion and the working
+mechanism, verified live on <device-ip>:
+
+### Why the ServiceConfig.json flags were useless (and keep coming back)
+- `/nvram/ServiceConfig.json` is the **cloud ConfigV2 cache**, not the
+  ConfigService override store. `set_service_cfg` writing
+  `fw.channels.force-keep-list=581836` / `fs.system.desc-cache-idle-sync=0`
+  into its `"config"` dict did nothing.
+- Trying to delete those keys is whack-a-mole: after a cleanup the next boot
+  refreshes the cloud config and puts them back (seen at 13:42, 13:45, 13:52
+  and 14:00 chain runs). They are inert cloud-config values; setup.sh no
+  longer writes OR cleans them (cleanup removed).
+- The real ConfigService override store is the `ConfigServer/Overrides` row
+  in `/nvram/system.conf.db` (plain store, base64 JSON; see CONFIG-FLAGS.md
+  "2026-12-26 update"). `ConfigService -so` does persist across reboot
+  (verified: force-keep-list still in `-lo` after the 13:46/13:48/13:51
+  boots). We do NOT use it: the user does not want flag-based persistence,
+  and setup.sh now removes a leftover force-keep-list with `ConfigService
+  -ro` + re-setting the two SWUP flags.
+- `/nvram/CSOverride.json` written before boot was NOT applied at boot
+  (`-lo` showed only the two SWUP flags 100 s later). Do not use it for boot
+  persistence.
+- Earlier notes about a `Cfg/MigrationChecksum` adoption gate were a false
+  lead (it is a legacy text-migration marker; persist-db raw fw.* rows are
+  never scanned).
+
+### What actually keeps the gated 581836 zip across boots (on device, no DNS)
+1. `build_pkg.py` keeps the stock manifest version + TLV checksum and builds
+   a fallback seed `desc-patched.gz` = `desc-orig.gz` (old snapshot) with
+   ONLY the 581836 record's `sha256`/`sz` changed to the gated zip.
+2. `patchonly.sh` stages `/nvram/plugins/581836.zip`, keeps the seed in
+   `/nvram/appstore/desc-patched.gz`, arms `persist:/poc_local=1`, and does
+   NOT overwrite the live descriptor cache.
+3. On the fly: `appstore/store/setup.sh` `match_desc_cache()` patches the
+   device's CURRENT `/nvram/desc_cache.json.gz` in place: all records and all
+   fields (cv, v, config hash, other channels) stay as the device has them;
+   only the 581836 record's `sha256`/`sz` become the installed gated zip's.
+   This keeps the cache compatible with newer catalog versions instead of
+   reverting it to the old build-time snapshot.  The seed is only the base
+   when desc_cache.json.gz is missing.  No-op when already matching.
+4. At boot the device builds its plugin status from the descriptor cache and
+   sends it to UDC; with the 581836 record at the device's current catalog
+   version and sha/sz matching the gated zip the cloud answers "No plugins
+   update" -> syncAll never runs -> NO `channels.roku.com` DNS query, no
+   catalog fetch, no re-download. The launch-time checksum check also passes.
+
+### Reboot-test evidence (normal DNS: dnslog only intercepts BBC host)
+- 13:39/13:41 boots with ServiceConfig flags removed + CSOverride.json
+  present (not applied): gated zip 42fca8a0 + desc 66c3d606 survived; chain
+  ran PC-free at 13:42; zero channels.roku.com queries from the device.
+- Rebuilt gated package with the new patchonly (md5 d696a4f6, desc
+  fb55344a) staged at 13:45; survived boots at 13:46, 13:48, 13:51, 13:55,
+  13:56, 13:59; zero channels.roku.com queries in dns.log across all of
+  them; chain ran PC-free (store :18080 + devweb :80 + install attempt 1
+  "Install Success.").
+- Final build (after deploy.sh was changed to ship the persistence package
+  inside the store bundle): gated zip md5 c1939908 (sha256 3e768233), desc
+  2bd68033.  The 14:04 store bundle staged it (setup.sh stage_gated_package),
+  the 14:05 reboot kept it (zero channels.roku.com/www.live queries; device
+  resolved 15 other hosts normally), and the 14:07 PC-free chain completed
+  (store 200, devweb 200, install attempt 1 "Install Success.", RECON-DONE).
+- Override row cleaned at 13:54 (`removed legacy force-keep-list`); the
+  13:59 boot's setup.log had no override-removal line -> the row stayed clean.
+- Chain-triggered watchdog reboots still happen sometimes during the dev
+  install (13:50, 13:58) and the one-shot reboot bundle causes a second
+  watchdog reboot ~55 s after boot (13:47, 13:56); both are unrelated to
+  persistence (gated package survived them too).
+
+### Code changes (uncommitted)
+- `appstore/store/setup.sh`: removed `set_service_cfg` and the legacy-key
+  cleanup; cleans a leftover force-keep-list override (`-ro` + SWUP flags)
+  and removes `/nvram/CSOverride.json`; new `stage_gated_package` accepts
+  `581836-gated.zip` + `desc-patched.gz` shipped in a store bundle.
+- `appstore/patchonly.sh`: keeps `desc-patched.gz` in `/nvram/appstore` and
+  re-matches `/nvram/desc_cache.json.gz` on PC-free cycles.
+- `CONFIG-FLAGS.md`: corrected override-store facts + the on-device
+  persistence mechanism and the rule: persistence must work on device, no
+  DNS hijack/blocking, no fw.* flags.
+
+### 2026-12-26 ~14:20: on-the-fly desc cache generation (compatible with updates)
+- Local harness (busybox awk/gzip/sha256sum, 5 cases): matching cache is a
+  no-op (no rewrite, seed kept current); a newer-version record (changed
+  cv/v/ck) gets ONLY sha256/sz rewritten (other fields + all other records
+  byte-identical); missing desc_cache seeds from desc-patched.gz; corrupt
+  desc_cache falls back to the seed; no 581836 record logs an error and
+  leaves the file untouched.
+- Device test: store bundle with a new gated zip (md5 ee2bf93e, sha256
+  09c8ec23..) but WITHOUT desc-patched.gz (old seed fbf89d6b stayed), chain
+  run -> `== persistence: desc cache matched to gated 581836 on the fly
+  (sha256 09c8ec23.. sz 1146880)`; record cv 24d11788.. preserved, other
+  records untouched; desc_cache + seed both ed7a966d.
+- Reboot at 14:21:39: zero channels.roku.com/www.live queries (14 other
+  hosts resolved); BBC Sounds ran the PC-free chain (new package + new
+  patchonly; match_desc_cache no-op as expected), store 200, devweb 200,
+  install attempt 1 "Install Success.", RECON-DONE.

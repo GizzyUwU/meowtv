@@ -40,12 +40,19 @@
   </section>
 
   <section id="up" class="card hidden">
-    <h2>Upload package</h2>
+    <h2>Add package</h2>
     <div class="row">
       <input id="file" type="file" accept=".zip,.pkg">
       <button id="send">Upload</button>
     </div>
     <div id="progress" class="progress hidden"><div id="bar"></div></div>
+    <div class="row gap">
+      <input id="url" type="url" placeholder="http://example.com/app.zip">
+      <button id="fetch" class="ghost">Install from URL</button>
+    </div>
+    <p class="muted hint">Install from URL downloads the package on the device
+      (<code>http://</code> only; the device has no TLS). For
+      <code>https://</code> links use <code>./appstore/push.sh &lt;url&gt;</code> on the PC.</p>
   </section>
 
   <section id="selfup" class="card hidden">
@@ -59,6 +66,17 @@
       <button id="selfSend">Update store</button>
     </div>
     <div id="selfProgress" class="progress hidden"><div id="selfBar"></div></div>
+  </section>
+
+  <section id="backup" class="card hidden">
+    <h2>Backup</h2>
+    <p class="muted hint">Export every library package and each app's saved data
+      as one zip, or restore a previous backup.</p>
+    <div class="row">
+      <button id="backupGet">Export backup</button>
+      <input id="backupFile" type="file" accept=".zip">
+      <button id="backupSend" class="ghost">Restore backup</button>
+    </div>
   </section>
 </main>
 

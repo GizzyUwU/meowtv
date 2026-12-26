@@ -16,8 +16,11 @@ in, in one step:
     all-root - the same parameters the proven gated payload used)
  4. patch dev_hash in the TLV, rebuild the md5 Merkle tree and the header
     MAC (.amp/in/build_pak.py, shm key) and write the forged zip
- 5. patch the matching desc_cache record (sha256/sz of the forged zip) and
-    print the device staging commands.
+ 5. build the fallback desc seed (desc-orig.gz with the 581836 record's
+    sha256/sz set to the forged zip) and print the device staging commands.
+    On device, store setup.sh patches the live /nvram/desc_cache.json.gz on
+    the fly (only the 581836 sha256/sz), so the seed is only used when that
+    file is missing.
 """
 import argparse
 import gzip
@@ -279,10 +282,12 @@ def main():
     patch_desc(sha, len(out), args.desc)
 
     print("""
-device staging: appstore/deploy.sh uploads this zip and the desc cache to the
-device as /tmp/own/581836-gated.zip + /tmp/own/desc-patched.gz; patchonly.sh
-copies them to /nvram/plugins/581836.zip + /nvram/desc_cache.json.gz and arms
-persist:/poc_local = "1" (PC-free reroot after the next boot).""")
+device staging: appstore/deploy.sh ships this zip (+ desc-patched.gz as the
+fallback seed) in the store bundle and as /tmp/own extras; patchonly.sh copies
+the zip to /nvram/plugins/581836.zip and arms persist:/poc_local = "1".
+store setup.sh then patches the device's live /nvram/desc_cache.json.gz on
+the fly (only the 581836 record's sha256/sz) so the boot sync keeps it
+(PC-free reroot after the next boot).""")
 
 
 if __name__ == "__main__":

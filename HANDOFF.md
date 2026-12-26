@@ -1247,3 +1247,125 @@ started the store daemon but never installed the dev channel.
   Also observed the chain reboot once (deploy timed out) and once clean on the
   same build; the new wait relaunches BBC Sounds after the reboot and
   succeeds.
+
+## setup.sh success detection, store backup/restore, PC push CLI + URL install (2026-12-26 ~12:30)
+
+- User report: `sudo ./setup.sh` "still doesn't work correctly, it gets
+  persist ... it wasn't persist before" - the PC-driven run printed
+  `== waiting for patch` and exited as failed, yet the chain had actually
+  hooked: the store daemon came up on :18080 ~3.5 min after the root stage
+  (`== store UI: ... token: ...`), and patchonly staged persistence.
+- Root cause of the false failure: `appstore/restore.sh` waited only 180s
+  for `RECON-DONE` in root.log while a factory-reset chain takes ~2-4 min
+  (patch6 22s sleep -> store setup -> dev-installer flags + Application
+  restart (~60-110s) -> devweb -> install_store).  `root_patch.py` also
+  buffered the device script output until the end and closed the root shell
+  at 180s, so restore.sh saw nothing, tailed a partial log and exited; then
+  `setup.sh` did one instant `curl :18080` check (store not up yet) and told
+  the user to re-run.  Also the store daemon was already up from the previous
+  run in re-run cases.
+- Fixes (success is now verified on the device):
+  - `webview/tools/root_patch.py`: `read_until(..., stream=True)` emits
+    complete lines through `out()` as they arrive; the recon/chain wait is
+    now 600s (was 180s) so it does not cut off a slow factory-reset chain.
+  - `appstore/store/setup.sh`: prints a random `== setup run <id>` marker
+    right after `step "setup start"` (used to prove devweb's setup.log is
+    from this run when the root shell stream dies mid-chain).
+  - `appstore/restore.sh`: `wait_chain`/`probe_device` stream root.log live
+    and poll the device.  Success = store daemon answers 200 on :18080 AND
+    device setup.sh finished (exact `=== RECON-DONE` line in root.log, or in
+    devweb `/nvram/appstore/run/setup.log` when it carries the same
+    `== setup run <id>`).  Channel install failure markers fail immediately.
+    Progress heartbeat every 30s (last steps.log line).  Persisted-device
+    branch uses the same check and relaunches 581836 only while the chain
+    has not reached the store (never once :18080 is up - avoids racing a
+    running setup.sh).  Writes this run's root log path to
+    `$POC_RUN/last-rootlog` (default /tmp/roku-poc).  Prints the store URL +
+    token and exits 1 with device log tails on real failure.
+  - `setup.sh`: passes `POC_RUN=$RUN` to deploy.sh, captures deploy rc, polls
+    :18080 briefly, reads the token live via devweb (digest rokudev) then
+    falls back to last-rootlog, prints persistence status or a real failure
+    (rc + last log lines + devweb setup.log tail) instead of guessing.
+- New features:
+  - Store API (`appstore/store/www/cgi-bin/api`, STORE_VERSION 2026-12-26.1):
+    `backup_list`, `file?path=...`, `POST restore`, `fetch?b64=...&name=...`.
+    All token-only (not loopback-allowlisted).  `file` path is allowlisted
+    (`library/<pkg>`, `data/<pkg>/registry.json`, `store.conf`,
+    `devlib.name`); `restore` validates zip magic + rejects `..` listings,
+    copies library packages/snapshots/devlib.name only, never token/pin/
+    store.conf.  `fetch` downloads with device busybox wget: **device wget
+    has no TLS**, so device-side URL install is http:// only; https gets an
+    explicit hint to use `appstore/push.sh`.  URL passed base64url (`?b64=`)
+    because `qs_get` does not URL-decode (same reason the web UI passes the
+    backup `file` path raw, not via URLSearchParams).
+  - Web UI (`store/www/{index.html,app.js,style.css}`): *Add package* gains
+    an Install-from-URL row + hint; new *Backup* card with Export backup
+    (builds the zip in the browser with a small store-method ZIP writer -
+    the device busybox has no zip applet) and Restore backup (POST restore).
+  - `appstore/push.sh`: PC CLI - upload a zip, upload from URL (downloaded on
+    the PC with curl so https works), `list`, `status`, `backup [out.zip]`
+    (Python zipfile), `restore <zip>`.  Token: `--token`/`STORE_TOKEN`, else
+    devweb :80 digest, else newest `/tmp/restore.*/root.log`.
+- Verified (PC-side harness, busybox httpd serving the real API against a
+  fake /nvram store; device was rebooting/ECP closed during this work):
+  - restore.sh wait logic unit test (10 cases: root.log done, sandbox-gone
+    marker not done, devweb setup.log matching run id, stale setup.log
+    ignored, failure markers, persisted branch, wait_chain success/timeout/
+    fail) - all pass.
+  - API: status/apps/backup_list/file/restore/fetch; unauthorized rejected
+    without token even from loopback; `file` rejects `../token`; restore
+    rejects non-zip and GET; busybox unzip strips `../` entries.
+  - push.sh: list, status, backup (valid zip incl. backup.json), delete +
+    restore roundtrip, push local file, push URL, API fetch http, fetch
+    https rejection, fetch bad zip.
+  - Web UI: node harness ran the real app.js click handlers against the
+    live API (export backup -> valid 4-file zip matching library; install
+    from URL -> added package; https rejected; restore -> package+snapshot
+    restored); headless Firefox screenshots desktop (900px) + mobile
+    (430px) show the new Add package row/hint and Backup card rendering
+    correctly (list + status populate).
+- Not yet verified on the NowTV: a full `sudo ./setup.sh` run with the new
+  wait/success detection, and push.sh / backup / fetch against the real
+  store daemon (device rebooted right after the previous chain).
+- Note: `appstore/reset.sh` still has the previous session's uncommitted
+  desc-stock patch in the working tree (untouched here).
+
+## On-device persistence: no flags, no DNS (2026-12-26 ~14:00)
+
+- User rejected the previous session's ServiceConfig.json flag write
+  ("those flags dont do shit") and requires persistence to work fully on
+  device, not relying on DNS.
+- Removed `set_service_cfg` from `appstore/store/setup.sh` (and the
+  legacy-key cleanup: the cloud config cache re-adds those keys at boot and
+  they are inert). Cleaned the leftover ConfigService override with `-ro`
+  and removed the CSOverride.json experiment (it was NOT applied at boot).
+- Real mechanism (verified live; see NOTES.md "Session 2026-12-26
+  ~13:00-14:10" and CONFIG-FLAGS.md "2026-12-26 update"): the gated 581836
+  package + `/nvram/desc_cache.json.gz` record matching the gated zip
+  (`desc-orig.gz` with only the 581836 `sha256`/`sz` patched) + stock plugin
+  identity -> UDC says "No plugins update" -> the boot sync never fetches
+  `channels.roku.com` -> zip survives.  The cache is generated ON THE FLY by
+  `appstore/store/setup.sh` (`match_desc_cache`): it patches the device's
+  CURRENT `/nvram/desc_cache.json.gz` in place (only the 581836 record's
+  sha256/sz; every other field/record stays, so newer catalog versions are
+  kept instead of being reverted to an old snapshot); `desc-patched.gz` in
+  `/nvram/appstore/` is only a fallback seed when desc_cache is missing.
+  `patchonly.sh` no longer overwrites desc_cache; `setup.sh` can also install
+  a gated package shipped in a store bundle (`stage_gated_package`).
+- Reboot tests (normal DNS: dnslog only intercepts the BBC host): gated zip
+  md5 d696a4f6 + desc fb55344a survived boots at 13:46, 13:48, 13:51, 13:55,
+  13:56, 13:59 with no override set; zero `channels.roku.com` queries from
+  the device; BBC Sounds loaded the local poc.html and the PC-free chain
+  restored the store + dev channel each time.  Final build (md5 c1939908 /
+  desc 2bd68033, shipped inside the store bundle by deploy.sh) survived the
+  14:05 reboot and ran the full PC-free chain at 14:07 (store 200, devweb
+  200, install attempt 1 "Install Success.", RECON-DONE).
+- DO NOT: write fw.* flags into ServiceConfig.json, rely on CSOverride.json
+  at boot, or make persistence depend on DNS blocking. Persistence must be
+  on device.
+
+- 14:20 on-the-fly generation verified on device: a new gated zip (md5
+  ee2bf93e, sha256 09c8ec23..) shipped without desc-patched.gz was matched by
+  patching the live desc cache (`desc cache matched ... on the fly`), record
+  cv preserved, desc_cache + seed ed7a966d; reboot at 14:21:39 kept it (zero
+  channels.roku.com queries) and the PC-free chain completed.
