@@ -22,12 +22,12 @@ SEL=$(mktemp /tmp/selector.XXXXXX.zip)
 # Refresh the gated BBC Sounds (581836) persistence package with the current
 # payloads + patchonly.sh.  patchonly.sh / setup.sh stage it on the device so
 # BBC Sounds becomes the PC-free reroot wrapper after the next boot
-# (poc_local armed).  build_pkg.py needs the Pak builder in .amp/in; if that
-# is missing, fall back to the last built files.
+# (poc_local armed).  If build_pkg.py or its Pak builder is missing, fall
+# back to the last built files.
 GATED="$AP/../webview/public/sqbuild/581836-gated.zip"
 GDSC="$AP/../webview/public/sqbuild/desc-patched.gz"
 if [ -f "$AP/../webview/tools/build_pkg.py" ] &&
-   [ -f "$AP/../.amp/in/build_pak.py" ]; then
+   [ -f "$AP/../webview/tools/build_pak.py" ]; then
     python3 "$AP/../webview/tools/build_pkg.py" --device "${DEVICE_IP:-}" ||
         echo "!! could not rebuild the gated BBC Sounds package"
 fi

@@ -15,7 +15,7 @@ in, in one step:
     overlay our pages, and mksquashfs it back (zstd, 128K, no xattrs,
     all-root - the same parameters the proven gated payload used)
  4. patch dev_hash in the TLV, rebuild the md5 Merkle tree and the header
-    MAC (.amp/in/build_pak.py, shm key) and write the forged zip
+    MAC (webview/tools/build_pak.py, shm key) and write the forged zip
  5. build the fallback desc seed (desc-orig.gz with the 581836 record's
     sha256/sz set to the forged zip) and print the device staging commands.
     On device, store setup.sh patches the live /nvram/desc_cache.json.gz on
@@ -38,7 +38,6 @@ ROOT = os.path.dirname(HERE)                       # webview/
 REPO = os.path.dirname(ROOT)
 SQ = os.path.join(ROOT, "public", "sqbuild")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-sys.path.insert(0, os.path.join(REPO, ".amp", "in"))
 import devnet  # noqa: E402
 from build_pak import build as pak_build  # noqa: E402
 

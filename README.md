@@ -1,10 +1,9 @@
-# Roku / NowTV WebView PoC workspace
+# MeowTV
 
-Two independent git repos plus a workspace setup script:
+MeowTV is a setup to gain root access and install custom channels on NowTV devices, specifically the 3801UK. This may work on other Roku devices or other NowTV devices, but there is no guarantee.
 
-    setup.sh     start/stop everything: DNS hijack, webview server, root listener
-    webview/     WebView console UI, JS exploit chain, PC-side root listener
-    appstore/    on-device app store (root daemon + web UI + TV channel)
+## Heavily vibe-coded warning
+While some of this I did myself, it heavily relied on the use of AI, including SubQ Savant, DeepSeek V4.1 Flash and some other AI models. Even this README is mostly written with AI. I kept all of the AI's MD files in the repo in case anyone wants to modify this project.
 
 ## Quick start
 
@@ -14,37 +13,42 @@ Two independent git repos plus a workspace setup script:
     sudo ./setup.sh status      # from another terminal
     sudo ./setup.sh stop
     sudo ./setup.sh dns         # keep ONLY the DNS hijack running (no device),
-    sudo ./setup.sh dns-stop    # e.g. across a NowTV reboot while doing other work
+                                # e.g. across a NowTV reboot while doing other work
+    sudo ./setup.sh dns-stop
 
 Then point the device DNS at this PC and open the target app. The console on
 the TV runs the OOB harness and the root stage; `setup.sh` already runs the
 listener that receives the shells.
 
-The NowTV IP is required and scopes the DNS hijack (only that client gets
-the hijacked answer); it's also used for the appstore deploy.
+The target apps need to be BBC ones. Specifically, this exploit is made to work with BBC iPlayer and BBC Sounds because they use a very old WebKit engine.
 
-## Persisted device
+The NowTV IP is required for ECP and the appstore deploy. The DNS hijack
+answers the hostname for every client that queries this PC, so the device's
+DNS needs to point at the PC.
 
-If the device already has the gated BBC Sounds 581836 package staged
-(`persist:/poc_local=1`), opening BBC Sounds runs the on-device root chain by
-itself and the PC dev bridge never comes up.  `sudo ./setup.sh` handles this:
-when the bridge does not answer it waits for the device's dev-web mongoose on
-`:80`, reads the store token from `/nvram/appstore/token`, and prints the
-store URL, token and setup/install logs instead of hanging.  The device-side
-scripts carry the required fixes (recreating `/nvram/mongoose/.htpasswd`,
-SIGKILL for busybox httpd/mongoose, no `wget -T`, setsid'd setup.sh, PATH in
-the PC-free chain).  The full root-cause write-up and a do-not-regress
-checklist are in `HANDOFF.md` ("Persisted-device chain") and
-`appstore/store/README.md` ("Device-side pitfalls").
+This can be flaky, so if a reboot happens, just try again.
 
-Persistence is entirely on-device and does **not** need the DNS hijack or a
-blocked catalog: on every root cycle `appstore/store/setup.sh` patches the
-device's current `/nvram/desc_cache.json.gz` in place, changing only the
-581836 record's `sha256`/`sz` to the gated zip (all other records/fields,
-including the catalog version, are kept), so the device reports no plugin
-update at boot and the boot sync never fetches `channels.roku.com`. See `CONFIG-FLAGS.md` ("2026-12-26 update") and
-`NOTES.md` ("Session 2026-12-26 ~13:00-14:10"). Do not rely on fw.* flags
-for persistence.
+This has been confirmed to work on software version 16.0.4 (16.0.4.853) but may not work in the future.
+
+## How It Works
+
+### The Web Engine
+BBC iPlayer/Sounds appear to use a 2012-era QtWebKit engine (the webhost process reports QtWebKit 4.10) based on the bugs present, though I can't fully confirm this. The exploit uses WebKit bug 160680, which shares the same root cause as CVE-2012-3748, to get an out-of-bounds read and write.
+
+### Mali Utgard GPU Kernel Driver
+This is the GPU driver used for NowTV 3801UK and it has a bug that frees a `mali_mem_allocation` while a VMA still references it, so we reclaim it with a fake object. The reclaim turns a `list_del` into an arbitrary write which overwrites `security_ops` with a fake table in a user page. A `prctl` call then runs `commit_creds(&init_cred)` for root, with us restoring `security_ops` afterwards. This is also the same primitive used again to zero grsec's chroot globals and patch libSecurity through the page cache. This closely matches CVE-2022-34830 but it's not confirmed to be the exact same bug.
+
+### libSecurity and the permission patch
+`patch6` patches libSecurity in the running Application process so permission checks pass. Combined with changing `Developer/Installer` and `Developer/Agree` in `/nvram/system.conf.db`, this unlocks the dev installer, which on NowTV devices is supposed to be fully inaccessible.
+
+### Custom App Store
+The custom app store needed some modifications to the developer setup. Stock mongoose in Application rejects POST requests to `plugin_install` with `Invalid action` (HTTP 577 for larger bodies) because `/nvram/incoming/swup_check` is missing or stale, which makes `plugin_install` route the request to its software-update handler instead of the install handler. To get around this, a custom mongoose dev server is run with `nopoly.so` preloaded (it overrides the `ToolsCryptoConcur` polyRead assert that otherwise kills `plugin_install`) and a fresh `swup_check`, allowing `plugin_install` to accept the upload and work.
+
+The custom app store then allows multiple dev apps to be installed through root. It keeps every package in its library and runs one app at a time in a second dev slot (`devlib`) while the store stays in `dev`. Because all apps in a slot share one registry namespace, it snapshots each app's data with a root helper and swaps the target's snapshot in before launching, so apps can't read each other's registry data.
+
+### Persistence
+
+For persistence, the stock BBC Sounds package is replaced with a forged, gated version that boot sync can't tell from the stock app: it keeps the stock manifest version and TLV checksum the same, and the store patches the 581836 record in the device's live `/nvram/desc_cache.json.gz` on the fly so its `sha256`/`sz` match the gated zip. At boot the device builds its plugin status from that descriptor cache and sends it to UDC, which answers "No plugins update", so the device never fetches from `channels.roku.com` and never re-downloads the stock package until an app update.
 
 ## Store CLI and backups
 
@@ -67,11 +71,11 @@ busybox has no TLS).  See `appstore/README.md` ("PC CLI") and
 
 `config.jsonc` at the workspace root is the single config for all subfolders:
 
-- `network.hostname` / `network.port` - what the DNS hijack points at this PC
-  and where the webview server listens (default 80, plain HTTP)
-- the NowTV IP given to `setup.sh` is used for ECP (`:8060`) and the appstore
-  deploy, not for DNS: `dnslog.py` answers the hijacked name for any client
-- `network.deviceIp` - the NowTV/Roku IP (appstore deploy)
+- `network.hostname` / `network.port` - the name the DNS hijack points at this
+  PC and the public HTTP port `site.py` listens on (default 80, plain HTTP);
+  `network.backendPort` is the internal webview server port (default 3002)
+- `device.ip` - the NowTV/Roku IP (ECP on `:8060` and the appstore deploy);
+  the IP given to `setup.sh` overrides it
 - `setup.installAppstore` - `setup.sh` also runs `appstore/deploy.sh`
 - `listeners.externalTerm.enabled` / `.port` - opt-in root terminal (`netshd`; default port 2324, the workspace config uses 2325)
 - `device.ecpMode` / `device.developerMode` - optional, applied from the root
