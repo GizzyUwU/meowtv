@@ -279,12 +279,10 @@ def main():
     patch_desc(sha, len(out), args.desc)
 
     print("""
-device staging (rootcmd RC=http://<device>:18080/cgi-bin/rootcmd):
-  PC:  python3 - <<'EOF'  # send on :4444 ...
-       or: nc -q1 <device> ... (device pulls)
-  dev: nc -w 120 <pc> 4444 > /nvram/plugins/581836.zip   (zip)
-       nc -w 120 <pc> 4444 > /nvram/desc_cache.json.gz   (desc)
-then verify md5 on device matches, and keep poc_local armed.""")
+device staging: appstore/deploy.sh uploads this zip and the desc cache to the
+device as /tmp/own/581836-gated.zip + /tmp/own/desc-patched.gz; patchonly.sh
+copies them to /nvram/plugins/581836.zip + /nvram/desc_cache.json.gz and arms
+persist:/poc_local = "1" (PC-free reroot after the next boot).""")
 
 
 if __name__ == "__main__":

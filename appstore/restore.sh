@@ -6,6 +6,8 @@
 #
 # Env:
 #   STORE_ZIP     local zip of appstore/store to deploy (see deploy.sh)
+#   STORE_GATED   gated BBC Sounds 581836 persistence package (optional)
+#   STORE_DESC    matching desc_cache.json.gz for the gated package (optional)
 #   WEBVIEW_DIR   path to the webview repo (default ../webview)
 #   DEVICE_IP     NowTV/Roku IP (default: config.jsonc device.ip, else SSDP)
 set -u
@@ -41,7 +43,7 @@ fi
 
 cd "$WEBVIEW_DIR" || exit 1
 echo "== waiting for dev bridge"
-tries=10
+tries=5
 [ -n "$APP" ] || tries=30
 ok=0
 for i in $(seq 1 $tries); do
@@ -49,7 +51,37 @@ for i in $(seq 1 $tries); do
   if echo "$out" | grep -q '"value":"ping"'; then ok=1; break; fi
   sleep 3
 done
-[ $ok = 1 ] || { echo "bridge not up"; exit 1; }
+if [ $ok != 1 ]; then
+  # A device that already has the persisted gated BBC Sounds package
+  # (persist:/poc_local=1) serves its LOCAL poc.html instead of the PC page,
+  # so the dev bridge never comes up: the device runs the PC-free chain by
+  # itself (patch6 -> setup.sh -> devweb mongoose :80 -> install_store).  Wait
+  # for that chain's devweb server and report its result instead of hanging.
+  echo "== no PC dev bridge: device is persisted, waiting for its PC-free chain"
+  devweb_up=0
+  for i in $(seq 1 75); do
+    if curl -s -m 3 --digest -u rokudev:rokudev -o /dev/null \
+        "http://$DEV/nvram/appstore/run/setup.log" 2>/dev/null; then
+      devweb_up=1; break
+    fi
+    sleep 2
+  done
+  if [ $devweb_up = 1 ]; then
+    tok=$(curl -s -m 3 --digest -u rokudev:rokudev \
+      "http://$DEV/nvram/appstore/token" 2>/dev/null | tr -d '\r\n')
+    echo "== device ran its PC-free chain (persisted BBC Sounds)"
+    echo "== store UI: http://$DEV:18080/  token: ${tok:-unknown}"
+    echo "== setup.log:"
+    curl -s -m 3 --digest -u rokudev:rokudev \
+      "http://$DEV/nvram/appstore/run/setup.log" 2>/dev/null | tail -25
+    echo "== install.log:"
+    curl -s -m 3 --digest -u rokudev:rokudev \
+      "http://$DEV/nvram/appstore/run/install.log" 2>/dev/null | tail -8
+    exit 0
+  fi
+  echo "bridge not up and the device's devweb :80 never came up"
+  exit 1
+fi
 
 echo "== installing harness"
 timeout 20 node tools/jsrun.mjs "$(cat exploit/harness.js)" 15000 2>/dev/null | head -c 160; echo
@@ -61,6 +93,10 @@ INSTALL_HTML=$TMP/install.html
 echo "== log: $ROOT_LOG"
 EXTRA=""
 [ -n "${STORE_ZIP:-}" ] && EXTRA="$STORE_ZIP:/tmp/own/store.zip"
+[ -n "${STORE_GATED:-}" ] && [ -f "$STORE_GATED" ] &&
+  EXTRA="$EXTRA $STORE_GATED:/tmp/own/581836-gated.zip"
+[ -n "${STORE_DESC:-}" ] && [ -f "$STORE_DESC" ] &&
+  EXTRA="$EXTRA $STORE_DESC:/tmp/own/desc-patched.gz"
 DEVICE_IP="$DEV" python3 tools/root_patch.py "$AP/patchonly.sh" $EXTRA > "$ROOT_LOG" 2>&1 &
 RP=$!
 # root_patch keeps listening for the next drop shell.  Free the drop/:5566
@@ -79,7 +115,7 @@ for i in $(seq 1 90); do
   kill -0 $RP 2>/dev/null || break
   sleep 2
 done
-tail -20 "$ROOT_LOG"
+tail -40 "$ROOT_LOG"
 
 if [ -n "$PKG" ]; then
 echo "== installing package"

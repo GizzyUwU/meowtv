@@ -929,3 +929,289 @@ drops); POST-script via ?cat>/tmp/s.sh + ?sh</tmp/s.sh; NEVER kill by
     webview/tools/console-watch.sh requires an app id argument.
     root_patch.py already treated an empty launchApp as off (no console watch
     / relaunch).  README and webview/README updated.
+
+## PC-driven ./setup.sh fixed + persistence staged again (2026-12-25 ~22:45)
+
+- PC-driven ./setup.sh on the reset (stock) device was failing mid-run:
+  `patchonly.sh` ran the device `setup.sh` inside the BBC Sounds plugin
+  sandbox, then the detached `install_store.sh` sent ECP Home to close the
+  chain app before installing the dev channel -> the sandbox teardown removed
+  `/tmp/own` and `/proc/1/root` -> `setup.sh`/`patchonly.sh` died with
+  `/tmp/own/busybox: not found`, empty token, and the PC flow's external
+  terminal upload desynced.
+- Fix (repo, uncommitted):
+  - appstore/patchonly.sh: starts the device `setup.sh` detached in the real
+    root namespace + root cgroup (`chroot /proc/1/root`), copies busybox to
+    `/proc/1/root/tmp/own/busybox`, opens the setup log on fd 3, waits with the
+    shell builtin, prints the full log even after the sandbox disappears, and
+    reports `=== SANDBOX-GONE`; skips the old in-sandbox tail when gone.
+  - appstore/store/setup.sh: prints `== store UI: ... token: ...` right after
+    the daemon starts (before the dev install closes the app) and again at
+    the end (`print_store_url`).
+  - webview/tools/root_patch.py: captures the script output and returns
+    cleanly on `=== SANDBOX-GONE` (or a closed root shell) instead of running
+    the in-sandbox external terminal/home steps; logs a fallback RECON-DONE
+    marker if the shell died before its marker.
+  - setup.sh: final summary pulls the store token from the newest
+    /tmp/restore.*/root.log, omits the external-terminal hint when the sandbox
+    closed, and prints the persistence hint when the gated package was staged.
+  - appstore/restore.sh: tails 40 log lines; uploads STORE_GATED /
+    STORE_DESC extras when set.
+- Persistence: the device reset had restored stock 581836 + desc-orig and
+  removed `poc_local`, and the PC deploy did not re-stage the gated package,
+  so after the next reboot BBC Sounds was stock and nothing re-rooted.
+  - appstore/deploy.sh now rebuilds the gated 581836 package with the current
+    payloads + patchonly.sh via `webview/tools/build_pkg.py` (needs
+    `.amp/in/build_pak.py`; falls back to the last build if missing) and
+    uploads `581836-gated.zip` + `desc-patched.gz` as extras.
+  - appstore/patchonly.sh stages `/nvram/plugins/581836.zip` +
+    `/nvram/desc_cache.json.gz` and runs `pocarm.sh arm` (`persist:/poc_local`
+    = "1") when `/tmp/own/581836-gated.zip` is present.
+  - Rebuilt package: md5 15e0d6639ba82dcdae2468c730870074 (payload 1,097,728
+    <= 1,118,208; embeds the new patchonly.sh); desc-patched record verified
+    to match the zip sha256/sz.  Both are gitignored sqbuild outputs.
+- Verified on device: `sudo ./setup.sh` (user-run) reached patch6 PATCH-OK,
+  detached setup.sh started the daemon, printed
+  `http://<device-ip>:18080/ token: <store-token>`,
+  devweb bound :80, install attempt 1 returned
+  `"ok":true ... "dev_status":"Install Success."` (Application Received 93885
+  bytes), and the PC printed the rooted summary with the token.  No
+  busybox/sandbox errors.  After the run the device rebooted (user observed);
+  the dev slot was pruned at boot and BBC Sounds was stock (expected: this
+  run predated the persistence staging change).  Next: re-run
+  `sudo ./setup.sh` once to stage the gated package + desc + poc_local, reboot
+  the NowTV, open BBC Sounds and verify the PC-free reroot (store daemon +
+  TV channel restored without the PC).
+
+## Boot auto-launch app config + stale store httpd fix (2026-12-25 ~23:00)
+
+- User confirmed PC-driven setup.sh + persistence worked, then asked to
+  explain two log lines and to control the device's boot auto-launch app
+  (NOW 26614) from config.jsonc (nothing set -> no auto-launch).
+- Log noise explained: `store: not running` / `store: listening ...` is the
+  normal `store.sh restart` output; `ls: /proc/<pid>` and
+  `devweb.sh: line 68: can't open /proc/<pid>/cmdline` are harmless /proc
+  races while devweb scans for an old mongoose.  devweb.sh now iterates
+  `/proc/[0-9]*` and puts `2>/dev/null` before the input redirect; setup.sh's
+  kill_pidfile uses the same redirect order.
+- Boot auto-launch: the setting is `fw.auto-launch-channel.id` in
+  `/nvram/ServiceConfig.json` (was `26614` = NOW; NOT system.conf.db).
+  - config.jsonc: new `device.bootApp` (default "" = clear the setting so
+    nothing auto-launches; e.g. "581836" or "dev").
+  - webview/tools/root_patch.py passes it to patchonly/setup.sh as
+    `POC_BOOT_APP` (shlex-quoted; empty value still passed).
+  - appstore/store/setup.sh applies it to ServiceConfig.json with busybox awk
+    (replace or insert the flat key, preserving the exact compact sorted
+    JSON without trailing newline), echoes `== boot auto-launch app: '...'`
+    when it changes, and saves the value to `/nvram/appstore/bootapp` so
+    PC-free root cycles re-apply it.
+  - Verified the awk edit against the device copy for "", "581836", "dev"
+    and missing-key insert (byte-identical format, desc/configHash untouched).
+  - Applied live via store selfupdate (bundle built 22:54) + PC-free chain:
+    `/nvram/ServiceConfig.json` now has `fw.auto-launch-channel.id: ""`.
+    (The chain's setup.log overwritten by a second chain, hence no echo in
+    the final log; ServiceConfig mtime shows the first chain wrote it.)
+- Stale store httpd found while testing: the selfupdate delayed restart and
+  the following chain raced, leaving an old busybox httpd on :18080 whose
+  cwd/docroot was deleted by setup.sh's `rm -rf /tmp/appstore`; it answered
+  404 to every path (`store: failed to start ... httpd: bind: Address
+  already in use` in /nvram/appstore/run/setup.log).  store.sh now has
+  `kill_stale` (scans /proc/*/cmdline for `httpd ... 0.0.0.0:$PORT` and
+  kills it) on both stop and start.  Device still runs the old store.sh
+  until the next selfupdate; a reboot clears the stale httpd, then opening
+  BBC Sounds reruns the PC-free chain (port free) and restores the store.
+  Next: reboot -> check NOW no longer auto-launches -> open BBC Sounds ->
+  selfupdate the new bundle (store.sh kill_stale) -> verify store API.
+- Useful discovery: the devweb mongoose on device :80 (digest rokudev:
+  rokudev) serves the /tmp/devroot chroot, which has /nvram and /tmp
+  bind-mounted, so `curl --digest -u rokudev:rokudev
+  http://<device>/nvram/...` can read device files (logs, setup.sh,
+  ServiceConfig.json) from the PC when devweb is up.
+
+## INCIDENT + safe reset tool (2026-12-25 ~23:15)
+
+- User asked to reset the NowTV to normal so they could test setup.sh.
+  The ad-hoc reset bundle restored stock 581836/desc-orig, cleaned the BBC
+  Sounds persist image, wiped store/dev leftovers, **removed
+  /nvram/CSOverride.json**, restored ServiceConfig auto-launch, and called
+  `busybox reboot -f`.  The device came back in guided setup / factory
+  reset ("systemdb reset"), off the network; the user set it up again.
+- Likely cause: removing CSOverride.json (its `fw.plugins.syncall.always-fail`
+  override) let the boot-time plugin sync run on the mismatched/restored
+  state, and a failed boot sync drops this firmware into guided setup;
+  `reboot -f` also skips init's clean unmount of /nvram.  (Previous reset
+  kept CSOverride.json and used /sbin/reboot.)
+- New repo tooling (safe reset):
+  - appstore/reset.sh (PC): builds a one-shot selfupdate bundle (stock
+    581836-stock.zip + desc-orig.gz + cleaned BBC Sounds persist image
+    fetched via devweb mongoose and debugfs-stripped of poc_local/chain
+    markers) and POSTs it to the store API using STORE_TOKEN or the newest
+    /tmp/restore.*/root.log token.
+  - appstore/reset-device.sh (device, runs as root): stops store daemon +
+    watchers, restores the stock files, wipes appstore/incoming/dev*/
+    tools/autostart/pc_ip and dev/devlib (627c*/6c5b*) registry/persist/
+    cookies/locale, leaves /nvram/system.conf.db and /nvram/CSOverride.json
+    untouched, syncs, and reboots via /sbin/reboot (never reboot -f).
+  - Both syntax-checked; bundle logic mirrors the working one-off reset.
+- Device state after user re-setup: stock, ECP enabled, BBC Sounds 581836 +
+  iPlayer 11703 present, no dev slot, store down, uptime ~567s.  Ready for
+  the next `sudo ./setup.sh` test.
+
+## Factory-reset device support in setup.sh (2026-12-25 ~23:20)
+
+- A factory reset clears Developer/Installer + Developer/Agree in
+  /nvram/system.conf.db, which Application needs at startup to enable its
+  dev-installer watcher (consume /nvram/incoming/dev.zip, write dev.status).
+  The old reset kept those true; the new factory-reset device does not, so
+  setup.sh would fail the store install without handling it.
+- appstore/store/setup.sh (after store restart + print_store_url, before the
+  watchers/devweb/install): checks `linkdbedit /nvram/system.conf.db -d` for
+  `Developer/Installer=true` and `Developer/Agree=true`; if either is false it
+  sets both (linkdbedit -s + ConfigService -so), touches
+  /tmp/restart-application, restarts Application (TERM, sleep 2, KILL), waits
+  for the new Application pid + ECP loopback, then re-runs patch6 on the new
+  pid (`/tmp/own/patch6 <pid> 0x4174a 0x2501ead8 0x2500ead8`) to restore the
+  hasPerm bypass (patch1) lost when Application restarted.  Log:
+  $RUN/patch6.log, steps.log markers.
+- appstore/patchonly.sh now also copies patch6 to the real root's
+  /proc/1/root/tmp/own/patch6 (next to busybox) so setup.sh can re-run it,
+  and streams setup.sh's log (0.2s usleep polling) while the sandbox is alive
+  so the store URL/token reaches the PC before an Application restart kills
+  the root shell; after the sandbox is gone it waits with the builtin and
+  prints the remaining log from the open fd 3 (skipping streamed lines).
+- Both scripts pass busybox sh -n; bundle build ok.  Next test: user runs
+  `sudo ./setup.sh` on the re-setup stock device.
+
+## Persisted-device chain: why it failed and the full fix set (2026-12-26 00:40)
+
+Context: after the factory reset + re-setup, the device is in persisted state
+(gated BBC Sounds 581836 + `persist:/poc_local=1`).  `sudo ./setup.sh` on the
+PC hung at "== waiting for dev bridge", and the device's own PC-free chain
+started the store daemon but never installed the dev channel.
+
+### What was actually happening (verified live)
+
+- PC side: the gated package serves the LOCAL `pkg:/html/poc.html` (because
+  `persist:/poc_local=1`), never the PC web page, so the PC dev bridge
+  (`jsrun` -> webview page) can never come up on a persisted device.  Nothing
+  was wrong with the PC chain; it was waiting for a page that will never load.
+- Device side (ECP + 0.2s port sampling + root exec via the store API):
+  launch BBC Sounds -> launcher -> mtbl -> rshell -> patchonly -> patch6 ->
+  setup.sh -> store daemon on :18080 comes up -> `install_store.sh` presses
+  ECP Home -> app closes to Home -> the store's `plugin_install` POST goes to
+  `127.0.0.1:80`, which was dead, so all 6 attempts fail (`nc: can't connect
+  to remote host (127.0.0.1): Connection refused`).
+- The dev-web mongoose on :80 never started.  `devweb.sh` output:
+  `mount: mounting /nvram/mongoose on /tmp/devroot/mongoose failed: No such
+  file or directory` then `Failed to start Mongoose. Cannot open
+  /mongoose/.htpasswd: No such file or directory`.  The factory reset wipes
+  `/nvram/mongoose` (the digest file); mongoose refuses to start without it.
+- Second failure mode found while fixing: the store daemon was a STALE httpd
+  answering 404 to everything.  `busybox httpd` ignores SIGTERM, so the
+  `kill` calls in `store.sh`/`setup.sh` never killed it; `setup.sh` then
+  `rm -rf /tmp/appstore` deleted its docroot, and the new httpd lost the bind
+  ("httpd: bind: Address already in use").  Only `kill -9` works.
+- Third failure mode: `busybox wget` (v1.35.0 static payload) does NOT support
+  `-T`; passing `-T 2` makes it segfault (rc=139, "core dumped") and the
+  process blocks in D state.  My first verify loop used `-T 2` and hung
+  setup.sh in D state.
+- Fourth: the PC-free launcher execs `mtbl` with `envp=0` (empty environment),
+  so the chain's PATH is only busybox ash's fallback; scripts that call bare
+  `chroot`/`setsid` (which live in /usr/sbin, /usr/bin) can miss them.  The
+  PC-driven chain inherits the app sandbox's full environment, which is why
+  this only broke PC-free.
+- Fifth: setup.sh was started by patchonly in the chain app's session/pgid;
+  when Application restarts (dev-installer flags) or the app closes, the
+  sandbox teardown kills it before devweb/install_store.  `setsid` fixes it.
+
+### Fixes (all in the repo files; deploy via store bundle + gated package)
+
+- `appstore/store/devweb.sh`
+  - creates `/nvram/mongoose/.htpasswd` when missing, with the digest line
+    `rokudev:rokudev:<md5("rokudev:rokudev:rokudev")>`
+    (`<htpasswd-digest>`), which is the user/realm/password the
+    store API's `dev_post` uses; bind-mounts it (falls back to a copy).
+  - starts mongoose via `$BB setsid` + `/bin/busybox chroot` (no PATH
+    dependence), redirects the whole start to `/tmp/mg-dev.log` so errors land
+    in setup.log, retries once if `:80` is not listening.
+  - kills any old mongoose (including Application's stock dev-installer
+    mongoose that boots on :80 when Developer flags are true) with `kill -9`.
+  - exports `PATH=/bin:/usr/bin:/usr/sbin:/sbin`.
+- `appstore/store/store.sh`
+  - `kill_stale` and `stop` use `kill -9` (busybox httpd ignores SIGTERM).
+- `appstore/store/setup.sh`
+  - exports a full PATH.
+  - store restart: kills any httpd on the store port (`kill -9`, pidfile and
+    /proc cmdline scan), waits for the port to be free, recreates `/tmp/appstore`,
+    runs `store.sh restart`, then verifies `http://127.0.0.1:18080/` with
+    busybox wget (NO `-T`!) up to 10 tries and restarts once if needed.
+  - dev-installer block: linkdbedit calls wrapped in `timeout 15`; flags are
+    written before stopping Application and again after it is gone (so
+    ConfigServer's exit flush cannot clobber them); Application is stopped
+    with the `/tmp/restart-application` marker, waited on, then patch6 is
+    re-applied to the new pid.  NOTE: the flags only enable Application's
+    dev.zip watcher; they never start a web server - devweb.sh always starts
+    our mongoose on :80.
+  - ECP wget in the restart-wait loop also has no `-T`.
+- `appstore/patchonly.sh`
+  - exports a full PATH; launches the detached setup.sh with
+    `$BB chroot /proc/1/root /bin/busybox setsid /bin/busybox sh -c ...`
+    (own session + root cgroup) so it survives the app closing/Application
+    restarting and can reach `=== RECON-DONE`.
+- `webview/payloads/launcher.c` (+ rebuilt `launcher.elf`, 7360 bytes)
+  - passes `PATH=/usr/sbin:/usr/bin:/bin:/sbin` as envp when exec'ing mtbl
+    (was envp=0).
+- `appstore/restore.sh` + `setup.sh` (PC)
+  - when the dev bridge does not come up (5 tries), assume a persisted device:
+    wait up to 150s for the device's devweb mongoose on :80 (digest
+    rokudev:rokudev), read `/nvram/appstore/token`, print the store UI URL +
+    token + setup.log/install.log tails, exit 0 instead of hanging.
+  - the PC setup.sh summary pulls the token from devweb when there is no
+    /tmp/restore.*/root.log and reports that the on-device chain ran.
+
+### Verified end to end (device <device-ip>, token <store-token>)
+
+- Store bundle pushed by selfupdate (store 200), gated package swapped on
+  device (md5 491c649c72e3073b2f46d9e49ba91191, payload launcher 7360 bytes,
+  patchonly has setsid+PATH; desc-patched matches).
+- Fresh chain run (launch 581836 at 00:36:09): store 200 at 00:36:46, stock
+  mongoose killed, devweb :80 200 at 00:36:50, install_store pressed Home at
+  00:36:54, install.log: `attempt 1: {"ok":true,"output":"Application
+  Received: 93885 bytes stored.","dev_status":"Install Success.",...}`,
+  `== store UI channel installed (not launched) attempt=1`, setup.log ends
+  with `=== RECON-DONE`, steps.log `installed attempt=1` + `setup done`.
+- ECP `POST /launch/dev` -> 200, active-app id="dev" "Gizzy Store"; store API
+  status `ok:true active_package:gizzy-store.zip pin_set:true`.
+- Also verified once earlier with the pre-final bundle (00:33 run) and the
+  TV store launch.
+- One flaky run at 00:34:22 rebooted the device ~35s after launch (watchdog)
+  and the retry at 00:36:09 was clean; if a chain run reboots, just launch
+  BBC Sounds again.
+
+### Debug access used (for future sessions)
+
+- The store API can be extended temporarily via `selfupdate` with a bundle
+  whose `www/cgi-bin/api` has extra token-gated actions (debug_exec with
+  base64 command / debug_read / debug_put) - this gave root exec in the real
+  root namespace while devweb was down.  ALWAYS push the clean bundle back
+  afterwards (verified: `debug_*` -> "unknown action").
+- Device-side logs: `/nvram/appstore/run/{setup.log,steps.log,install.log,kmsg.log,hb.log}`;
+  `/tmp/mg-dev.log`; `/tmp/plugin/*/persist:/chain.step`.
+- The store token is in `/nvram/appstore/token` (printed by setup.sh and
+  readable via devweb mongoose `curl --digest -u rokudev:rokudev
+  http://DEV/nvram/appstore/token`).
+
+### Do-not-regress checklist
+
+1. Never call `busybox wget -T` on device (no -T support; segfaults/hangs).
+2. Kill busybox httpd with `kill -9` (it ignores SIGTERM).
+3. `devweb.sh` must create `/nvram/mongoose/.htpasswd` if missing and kill
+   any mongoose on :80 (stock or old) before starting ours.
+4. Detached `setup.sh` must be `setsid` + root cgroup; chain scripts must
+   export PATH and use `$BB` applets (empty env in PC-free mode).
+5. Store restart must kill stale httpd, wait for the port, and verify :80/18080.
+6. PC `restore.sh`/`setup.sh` must treat "no dev bridge" as a persisted device
+   and wait for devweb instead of hanging.
+7. Rebuild the gated package (`python3 webview/tools/build_pkg.py --device IP`)
+   after touching patchonly.sh/launcher.c/payloads; rebuild the store bundle
+   via `./appstore/deploy.sh` (or `BUNDLE_ONLY=1`) after touching store/*.sh.

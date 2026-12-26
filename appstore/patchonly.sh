@@ -1,5 +1,9 @@
 #!/tmp/own/busybox sh
 # patchonly.sh: run after patch6 has unlocked the real rootfs view.
+# The PC-free launcher execs the chain with an empty environment, so set a
+# full PATH (busybox ash's fallback may lack /usr/sbin) for every helper.
+PATH=/bin:/usr/bin:/usr/sbin:/sbin
+export PATH
 BB=/tmp/own/busybox
 # Persistent progress markers in the plugin's persist: mount (survive a
 # watchdog reset; read /tmp/plugin/*/persist:/chain.step after reboot).
@@ -94,6 +98,26 @@ esac
 $BB rm -rf "$T"
 EOF
 $BB chmod 644 "$DATA/pocarm.sh" 2>/dev/null
+
+# --- persistence: gated BBC Sounds package + desc cache + poc_local ---------
+# The PC deploy uploads the gated package built by webview/tools/build_pkg.py.
+# Staging it makes BBC Sounds the PC-free reroot wrapper after the next boot:
+# main.brs serves pkg:/html/poc.html when persist:/poc_local is "1", and that
+# page execs /pkg:/lib/launcher (no PC or DNS needed).  desc-patched.gz makes
+# the boot sync keep this zip instead of re-downloading stock.
+if [ -f /tmp/own/581836-gated.zip ]; then
+  $BB mkdir -p /proc/1/root/nvram/plugins 2>/dev/null
+  if $BB cp -f /tmp/own/581836-gated.zip /proc/1/root/nvram/plugins/581836.zip 2>/dev/null; then
+    echo "== persistence: staged gated BBC Sounds package"
+    if [ -f /tmp/own/desc-patched.gz ]; then
+      $BB cp -f /tmp/own/desc-patched.gz /proc/1/root/nvram/desc_cache.json.gz 2>/dev/null
+    fi
+    $BB sh "$DATA/pocarm.sh" "$BB" arm
+  else
+    echo "!! persistence: could not stage gated BBC Sounds package"
+  fi
+fi
+
 # PC IP: env override, then what root_patch.py left at /nvram/tmp/pc_ip, then
 # the DNS server we were handed (the PC while the hijack is up).
 POC_PC=${POC_PC:-$(cat /nvram/tmp/pc_ip 2>/dev/null)}
@@ -109,13 +133,62 @@ if [ -f /tmp/own/store.zip ]; then
   $BB mkdir -p "$DATA"
   $BB unzip -o -q /tmp/own/store.zip -d "$DATA"
 fi
+SANDBOX_GONE=0
 if [ -f "$DATA/setup.sh" ]; then
-  # No boot-hook audit here: it is slow and can outlive the root session.
+  # Run setup.sh DETACHED in the real root namespace + root cgroup.  The dev
+  # channel install closes the chain app (ECP Home), which tears down this
+  # plugin sandbox: /tmp/own and /proc/1/root disappear.  setup.sh must
+  # survive that, and its log must stay readable (open fd 3 below).
   mark "pre-setup"
-  AUDIT_NVRAM_HOOKS=0 $BB sh "$DATA/setup.sh"
+  $BB mkdir -p "$DATA/run" /proc/1/root/tmp/own 2>/dev/null
+  $BB cp -f /tmp/own/busybox /proc/1/root/tmp/own/busybox 2>/dev/null
+  $BB cp -f /tmp/own/patch6 /proc/1/root/tmp/own/patch6 2>/dev/null
+  $BB chmod 755 /proc/1/root/tmp/own/busybox /proc/1/root/tmp/own/patch6 2>/dev/null
+  SLOG=$DATA/run/setup.log
+  : > "$SLOG" 2>/dev/null
+  # No boot-hook audit here: it is slow and can outlive the root session.
+  # setsid: setup.sh must survive Application restarting (dev-installer
+  # flags) and the chain app closing (install_store presses Home), which tear
+  # down the plugin sandbox's session/process group.
+  $BB chroot /proc/1/root /bin/busybox setsid /bin/busybox sh -c \
+    'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; AUDIT_NVRAM_HOOKS=0; export AUDIT_NVRAM_HOOKS; PATH=/bin:/usr/bin:/usr/sbin:/sbin; export PATH; exec /tmp/own/busybox sh /nvram/appstore/setup.sh' \
+    >> "$SLOG" 2>&1 < /dev/null &
+  SPID=$!
+  exec 3< "$SLOG"
+  # Stream setup.sh's log while this sandbox is alive: the dev-installer setup
+  # may restart Application, which kills the root shell before setup.sh ends.
+  # Once the sandbox disappears (busybox gone), stop polling and use wait +
+  # the open fd 3 to print the rest.
+  _lines=0
+  while kill -0 "$SPID" 2>/dev/null; do
+    if [ -x "$BB" ] && [ -f "$SLOG" ]; then
+      _cur=$($BB wc -l < "$SLOG" 2>/dev/null | $BB awk '{print $1}')
+      if [ -n "$_cur" ] && [ "$_cur" -gt "$_lines" ]; then
+        $BB sed -n "$((_lines + 1)),${_cur}p" "$SLOG" 2>/dev/null
+        _lines=$_cur
+      fi
+    fi
+    [ -x "$BB" ] || break
+    $BB usleep 200000 2>/dev/null || $BB sleep 1
+  done
+  # wait is a shell builtin and fd 3 stays valid after the sandbox is torn
+  # down, so collect the full log even if the app close removed /proc/1/root.
+  wait "$SPID"
+  if [ ! -x "$BB" ] || [ ! -d "$DATA" ]; then
+    SANDBOX_GONE=1
+    echo "=== SANDBOX-GONE"
+  fi
+  _i=0
+  while [ "$_i" -lt "$_lines" ] && IFS= read -r _line <&3; do _i=$((_i + 1)); done
+  while IFS= read -r _line <&3; do printf '%s\n' "$_line"; done
+  exec 3<&-
   mark "post-setup"
 else
   echo "store: not installed"
+fi
+if [ "$SANDBOX_GONE" = 1 ]; then
+  echo "=== RECON-DONE"
+  exit 0
 fi
 # setup.sh recreated the runtime from $DATA/www; keep the CGIs out.
 $BB rm -f "$DATA_WWW/cgi-bin/rootcmd" "$DATA_WWW/cgi-bin/pocarm" \

@@ -8,6 +8,9 @@
 # runs in the real root namespace and sees /nvram, /tmp and /www directly.
 #
 # Expects /tmp/own/busybox from the root harness.  Idempotent.
+# The PC-free chain execs us with an empty environment: always set PATH.
+PATH=/bin:/usr/bin:/usr/sbin:/sbin
+export PATH
 BB=/tmp/own/busybox
 [ -x "$BB" ] || BB=/tmp/appstore/bin/busybox
 # The runtime dir is recreated below; if the only busybox is inside it, keep a
@@ -58,7 +61,7 @@ kill_pidfile() {
     p=$("$BB" cat "$1" 2>/dev/null)
     [ -n "$p" ] || return 0
     if [ -r "/proc/$p/cmdline" ] &&
-       "$BB" tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | "$BB" grep -q "$2"; then
+       "$BB" tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline" | "$BB" grep -q "$2"; then
         "$BB" kill "$p" 2>/dev/null
     fi
 }
@@ -158,6 +161,71 @@ if [ "${BLOCK_UPDATES:-1}" = 1 ] && [ -x "$REAL/bin/ConfigService" ]; then
     echo "== software updates blocked (fw.swup.update.on.boot=false)"
 fi
 
+# --- boot auto-launch app ----------------------------------------------------
+# /nvram/ServiceConfig.json holds the device's config overrides; its
+# fw.auto-launch-channel.id is the app the firmware launches after boot (NOW
+# 26614 on a stock NowTV).  POC_BOOT_APP comes from config.jsonc
+# device.bootApp via root_patch.py; "" = no auto-launch.  The value is saved
+# to $DATA/bootapp so PC-free root cycles re-apply the same setting.
+BOOTAPP=""
+if [ "${POC_BOOT_APP+x}" = x ]; then
+    BOOTAPP=$POC_BOOT_APP
+    "$BB" printf '%s' "$BOOTAPP" > "$DATA/bootapp" 2>/dev/null
+elif [ -f "$DATA/bootapp" ]; then
+    BOOTAPP=$("$BB" cat "$DATA/bootapp" 2>/dev/null)
+fi
+case "$BOOTAPP" in
+    *[!A-Za-z0-9_-]*)
+        echo "!! bootApp '$BOOTAPP' is not an app id - ignoring"
+        BOOTAPP="" ;;
+esac
+apply_boot_app() {
+    cfgf=$REAL/nvram/ServiceConfig.json
+    if [ ! -f "$cfgf" ]; then
+        echo "!! bootApp: $cfgf missing"
+        return 0
+    fi
+    tmp=$RUN/ServiceConfig.tmp
+    "$BB" awk -v app="$BOOTAPP" '
+        BEGIN { found = 0; ins = 0 }
+        {
+            line = $0
+            key = "\"fw.auto-launch-channel.id\":\""
+            p = index(line, key)
+            if (p > 0) {
+                pre = substr(line, 1, p + length(key) - 1)
+                rest = substr(line, p + length(key))
+                q = index(rest, "\"")
+                if (q > 0) { line = pre app substr(rest, q); found = 1 }
+            }
+            lines[NR] = line
+            if (!found && ins == 0 && index(line, "\"config\":{") > 0) ins = NR
+        }
+        END {
+            out = ""
+            for (i = 1; i <= NR; i++) {
+                l = lines[i]
+                if (!found && i == ins) {
+                    c = index(l, "\"config\":{")
+                    l = substr(l, 1, c + 9) key app "\"," substr(l, c + 10)
+                }
+                out = out (i > 1 ? "\n" : "") l
+            }
+            printf "%s", out
+        }
+    ' "$cfgf" > "$tmp" 2>/dev/null
+    if [ -s "$tmp" ]; then
+        if ! "$BB" cmp -s "$cfgf" "$tmp"; then
+            "$BB" cat "$tmp" > "$cfgf"
+            echo "== boot auto-launch app: '${BOOTAPP:-none}' (fw.auto-launch-channel.id)"
+        fi
+    else
+        echo "!! bootApp: could not update $cfgf"
+    fi
+    "$BB" rm -f "$tmp" 2>/dev/null
+}
+apply_boot_app
+
 echo "== store setup: $DATA (runtime /tmp/appstore in real root)"
 "$BB" mkdir -p "$DATA/bin" "$DATA/library" "$DATA/www" "$RT/bin" "$RT/run"
 
@@ -194,11 +262,34 @@ fi
 
 # Stop a daemon from an earlier root cycle, then materialize a clean runtime
 # on the real root's exec /tmp.
+# Kill any busybox httpd still bound to the store port, even if the pidfile is
+# stale/missing.  An old httpd that outlives the `rm -rf $RT` below keeps a
+# deleted docroot and answers 404 to everything while the new daemon loses the
+# bind, so make sure the port is actually free before recreating the runtime.
+store_port=$("$BB" sed -n 's/^PORT=//p' "$DATA/store.conf" 2>/dev/null | "$BB" head -1)
+store_port=${store_port:-18080}
+kill_store_httpd() {
+    for d in /proc/[0-9]*; do
+        [ -r "$d/cmdline" ] || continue
+        c=$("$BB" tr '\0' ' ' 2>/dev/null < "$d/cmdline") || continue
+        case "$c" in
+            *httpd*"0.0.0.0:$store_port"*) "$BB" kill -9 "${d#/proc/}" 2>/dev/null ;;
+        esac
+    done
+}
 if [ -f "$RT/run/httpd.pid" ]; then
     old=$("$BB" cat "$RT/run/httpd.pid" 2>/dev/null)
-    [ -n "$old" ] && "$BB" kill "$old" 2>/dev/null
-    "$BB" sleep 1
+    [ -n "$old" ] && "$BB" kill -9 "$old" 2>/dev/null
 fi
+kill_store_httpd
+"$BB" sleep 1
+kill_store_httpd
+n=0
+while [ "$n" -lt 10 ] && "$BB" netstat -ltn 2>/dev/null | "$BB" grep -q ":$store_port "; do
+    "$BB" sleep 1
+    kill_store_httpd
+    n=$((n + 1))
+done
 "$BB" rm -rf "$RT"
 "$BB" mkdir -p "$RT/bin" "$RT/run"
 "$BB" cp -f "$BB" "$RT/bin/busybox" || { echo "!! busybox copy failed"; exit 1; }
@@ -213,7 +304,121 @@ fi
 # Start inside the real root namespace (chroot to /proc/1/root).
 step "store restart"
 "$BB" chroot "$REAL" /tmp/appstore/bin/busybox sh /tmp/appstore/store.sh restart
+# Verify the daemon actually serves the UI; one retry if the first start lost
+# a bind race or the old httpd was still shutting down.
+n=0
+while [ "$n" -lt 10 ]; do
+    "$BB" wget -q -O /dev/null "http://127.0.0.1:$store_port/" 2>/dev/null && break
+    n=$((n + 1))
+    "$BB" sleep 1
+done
+if [ "$n" -ge 10 ]; then
+    echo "!! store did not answer on :$store_port; restarting once"
+    "$BB" chroot "$REAL" /tmp/appstore/bin/busybox sh /tmp/appstore/store.sh restart
+fi
 step "store restarted"
+
+# Print the URL with the device's real address (default-route interface first,
+# else any non-loopback address) and the token.  Called before the dev install
+# too: that step closes the chain app and tears down the caller's sandbox.
+print_store_url() {
+    PORT=$("$BB" sed -n 's/^PORT=//p' "$DATA/store.conf" | "$BB" head -1)
+    DEVIP=""
+    for d in $("$BB" awk '$2=="00000000"{print $1}' /proc/net/route 2>/dev/null); do
+        DEVIP=$("$BB" ifconfig "$d" 2>/dev/null |
+            "$BB" sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | "$BB" head -1)
+        [ -n "$DEVIP" ] && break
+    done
+    [ -n "$DEVIP" ] || DEVIP=$("$BB" ifconfig 2>/dev/null |
+        "$BB" sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' |
+        "$BB" grep -v '^127\.' | "$BB" head -1)
+    echo "== store UI: http://${DEVIP:-<device-ip-unavailable>}:${PORT:-18080}/  token: $("$BB" cat "$DATA/token")"
+}
+print_store_url
+
+# --- dev installer gate ------------------------------------------------------
+# Application's dev-installer watcher (consumes /nvram/incoming/dev.zip, writes
+# /www/cgi-bin/pkgs/dev.status) is enabled at Application START when
+# Developer/Installer and Developer/Agree are true in system.conf.db.  It does
+# NOT start any web server (devweb.sh always starts our mongoose on :80).
+# A factory-reset device has both flags false.  Application's ConfigServer
+# owns the DB while it runs, so stop Application FIRST (with the restart
+# marker so autostart brings it back), then edit the DB with linkdbedit, then
+# wait for the new Application and re-apply patch6's hasPerm bypass to its
+# new pid (patchonly.sh copied patch6 to /tmp/own/patch6 in the real root).
+# setup.sh runs setsid'd from patchonly.sh, so it survives the Application
+# restart even though the chain app's sandbox closes.
+NEED_DEV=0
+"$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -d 2>/dev/null |
+    "$BB" grep -q '^Developer/Installer=true' || NEED_DEV=1
+"$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -d 2>/dev/null |
+    "$BB" grep -q '^Developer/Agree=true' || NEED_DEV=1
+if [ "$NEED_DEV" = 1 ]; then
+    step "enabling dev installer flags"
+    # Write the flags first (in case this process does not survive the
+    # Application stop), then again after Application is gone so its
+    # ConfigServer exit flush cannot clobber the edit.
+    "$BB" timeout 15 "$BB" chroot "$REAL" /bin/linkdbedit \
+        /nvram/system.conf.db -s Developer/Installer true >/dev/null 2>&1
+    "$BB" timeout 15 "$BB" chroot "$REAL" /bin/linkdbedit \
+        /nvram/system.conf.db -s Developer/Agree true >/dev/null 2>&1
+    "$BB" touch "$REAL/tmp/restart-application" 2>/dev/null
+    apid=$("$BB" pidof Application 2>/dev/null | "$BB" awk '{print $1}')
+    if [ -n "$apid" ]; then
+        step "stopping Application pid=$apid for dev installer"
+        "$BB" kill -TERM "$apid" 2>/dev/null
+        n=0
+        while [ "$n" -lt 10 ] && "$BB" kill -0 "$apid" 2>/dev/null; do
+            "$BB" sleep 1
+            n=$((n + 1))
+        done
+        "$BB" kill -9 "$apid" 2>/dev/null
+        n=0
+        while [ "$n" -lt 10 ] && "$BB" kill -0 "$apid" 2>/dev/null; do
+            "$BB" sleep 1
+            n=$((n + 1))
+        done
+    fi
+    # Application/ConfigServer is stopped now: the DB edit cannot be
+    # clobbered by its shutdown flush.
+    "$BB" timeout 15 "$BB" chroot "$REAL" /bin/linkdbedit \
+        /nvram/system.conf.db -s Developer/Installer true >/dev/null 2>&1
+    "$BB" timeout 15 "$BB" chroot "$REAL" /bin/linkdbedit \
+        /nvram/system.conf.db -s Developer/Agree true >/dev/null 2>&1
+    step "db flags: $("$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -g Developer/Installer 2>/dev/null)/$("$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -g Developer/Agree 2>/dev/null)"
+    if [ -n "$apid" ]; then
+        npid=""
+        n=0
+        while [ "$n" -lt 30 ]; do
+            "$BB" sleep 1
+            npid=$("$BB" pidof Application 2>/dev/null | "$BB" awk '{print $1}')
+            [ -n "$npid" ] && [ "$npid" != "$apid" ] && break
+            npid=""
+            n=$((n + 1))
+        done
+        n=0
+        while [ "$n" -lt 20 ]; do
+            "$BB" wget -q -O /dev/null "http://127.0.0.1:8060/query/device-info" 2>/dev/null && break
+            "$BB" sleep 1
+            n=$((n + 1))
+        done
+        step "Application back pid=${npid:-none}"
+        if [ -n "$npid" ] && [ -x /tmp/own/patch6 ]; then
+            "$BB" sleep 2
+            step "re-patching Application pid=$npid"
+            /tmp/own/patch6 "$npid" 0x4174a 0x2501ead8 0x2500ead8 \
+                > "$RUN/patch6.log" 2>&1 &
+            p6=$!
+            n=0
+            while [ "$n" -lt 40 ] && kill -0 "$p6" 2>/dev/null; do
+                "$BB" sleep 1
+                n=$((n + 1))
+            done
+            kill -9 "$p6" 2>/dev/null
+            step "re-patch done after ${n}s: $("$BB" tail -n 1 "$RUN/patch6.log" 2>/dev/null)"
+        fi
+    fi
+fi
 
 # Slot watcher: restores donor channel packages after temporary launches.
 if [ -f "$RT/slotwatch.sh" ]; then
@@ -314,18 +519,6 @@ if [ "${AUDIT_NVRAM_HOOKS:-1}" = 1 ]; then
         'for f in $(grep -rIl "/nvram" /etc /bin /init /sbin /usr/sbin 2>/dev/null); do echo "-- $f"; grep -n "/nvram" "$f" | head -10; done' 2>/dev/null
 fi
 
-PORT=$("$BB" sed -n 's/^PORT=//p' "$DATA/store.conf" | "$BB" head -1)
-# Print the URL with the device's real address: the interface holding the
-# default route first, else any non-loopback address.
-DEVIP=""
-for d in $("$BB" awk '$2=="00000000"{print $1}' /proc/net/route 2>/dev/null); do
-    DEVIP=$("$BB" ifconfig "$d" 2>/dev/null |
-        "$BB" sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | "$BB" head -1)
-    [ -n "$DEVIP" ] && break
-done
-[ -n "$DEVIP" ] || DEVIP=$("$BB" ifconfig 2>/dev/null |
-    "$BB" sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' |
-    "$BB" grep -v '^127\.' | "$BB" head -1)
-echo "== store UI: http://${DEVIP:-<device-ip-unavailable>}:${PORT:-18080}/  token: $("$BB" cat "$DATA/token")"
+print_store_url
 step "setup done"
 echo "=== RECON-DONE"

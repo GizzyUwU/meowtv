@@ -236,7 +236,13 @@ int main(void) {
         }
         char *av[2];
         av[0] = "mtbl"; av[1] = 0;
-        sc(SYS_execve, (l)"/tmp/own/mtbl", (l)av, 0, 0, 0, 0);
+        /* Full PATH: the PC-driven chain inherits the app sandbox's
+         * environment, but this launcher runs with envp=0.  Chain scripts use
+         * chroot/setsid (in /usr/sbin and /usr/bin), which an empty/default
+         * PATH can miss. */
+        static char *ev[2];
+        ev[0] = "PATH=/usr/sbin:/usr/bin:/bin:/sbin"; ev[1] = 0;
+        sc(SYS_execve, (l)"/tmp/own/mtbl", (l)av, (l)ev, 0, 0, 0);
         sc(SYS_exit, 127, 0, 0, 0, 0, 0);
     }
     log_s("mtbl started\n");

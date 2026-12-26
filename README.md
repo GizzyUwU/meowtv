@@ -23,6 +23,20 @@ listener that receives the shells.
 The NowTV IP is required and scopes the DNS hijack (only that client gets
 the hijacked answer); it's also used for the appstore deploy.
 
+## Persisted device
+
+If the device already has the gated BBC Sounds 581836 package staged
+(`persist:/poc_local=1`), opening BBC Sounds runs the on-device root chain by
+itself and the PC dev bridge never comes up.  `sudo ./setup.sh` handles this:
+when the bridge does not answer it waits for the device's dev-web mongoose on
+`:80`, reads the store token from `/nvram/appstore/token`, and prints the
+store URL, token and setup/install logs instead of hanging.  The device-side
+scripts carry the required fixes (recreating `/nvram/mongoose/.htpasswd`,
+SIGKILL for busybox httpd/mongoose, no `wget -T`, setsid'd setup.sh, PATH in
+the PC-free chain).  The full root-cause write-up and a do-not-regress
+checklist are in `HANDOFF.md` ("Persisted-device chain") and
+`appstore/store/README.md` ("Device-side pitfalls").
+
 ## Config
 
 `config.jsonc` at the workspace root is the single config for all subfolders:
@@ -41,6 +55,11 @@ the hijacked answer); it's also used for the appstore deploy.
   after reboot; `""` (the default) disables auto-launch and you open the app
   on the TV yourself. Set it to an app id to auto-launch it, e.g. `581836`
   (the BBC Sounds root-exploit wrapper); it warns and continues if ECP refuses
+- `device.bootApp` - app the device itself auto-launches at boot; the device
+  `setup.sh` writes it to `fw.auto-launch-channel.id` in
+  `/nvram/ServiceConfig.json` (stock value `26614` = NOW). `""` (the default)
+  clears the setting so nothing auto-launches; e.g. `"581836"` boots the
+  BBC Sounds root-exploit wrapper, `"dev"` the Gizzy Store channel
 - `listeners.drop` / `listeners.root` - ports the exploit needs (always started)
 - `verboseLogs`, `timestamps`, `logLimit`, `autoRun`, `pcIp`, ...
 

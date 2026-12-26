@@ -45,4 +45,23 @@ if [ "${BUNDLE_ONLY:-0}" = 1 ]; then
     echo "$ZIP"
     exit 0
 fi
-STORE_ZIP=$ZIP exec "$AP/restore.sh" "${1:-}"
+
+# Refresh the gated BBC Sounds (581836) persistence package with the current
+# payloads + patchonly.sh.  patchonly.sh stages it on the device so BBC Sounds
+# becomes the PC-free reroot wrapper after the next boot (poc_local armed).
+# build_pkg.py needs the Pak builder in .amp/in; if that is missing, fall back
+# to the last built files.
+GATED="$AP/../webview/public/sqbuild/581836-gated.zip"
+GDSC="$AP/../webview/public/sqbuild/desc-patched.gz"
+if [ -f "$AP/../webview/tools/build_pkg.py" ] &&
+   [ -f "$AP/../.amp/in/build_pak.py" ]; then
+    python3 "$AP/../webview/tools/build_pkg.py" --device "${DEVICE_IP:-}" ||
+        echo "!! could not rebuild the gated BBC Sounds package"
+fi
+if [ -f "$GATED" ]; then
+    echo "== persistence package: $GATED"
+else
+    GATED=""
+fi
+[ -f "$GDSC" ] || GDSC=""
+STORE_ZIP=$ZIP STORE_GATED=$GATED STORE_DESC=$GDSC exec "$AP/restore.sh" "${1:-}"

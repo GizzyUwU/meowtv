@@ -38,7 +38,12 @@
     // App id setup.sh/restore.sh auto-launch over ECP after reboot; "" = off
     // (open the app on the TV yourself).  Set it to an app id to auto-launch
     // it, e.g. "581836" (the BBC Sounds root-exploit wrapper).
-    "launchApp": "",
+    "launchApp": "581836",
+    // App the device itself auto-launches at boot: edits fw.auto-launch-channel.id
+    // in /nvram/ServiceConfig.json (currently "26614", the NOW app). "" = no
+    // auto-launch (clears it). Set it to an app id, e.g. "581836" (the BBC
+    // Sounds root-exploit wrapper) or "dev" (Gizzy Store).
+    "bootApp": "",
     // Send ECP Home once the exploit session is done (the root shell survives).
     "goHome": true,
     // Device-side watchdog: relaunch the console after root and keep re-opening

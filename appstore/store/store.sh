@@ -21,12 +21,28 @@ running() {
     [ -n "$pid" ] && "$BB" kill -0 "$pid" 2>/dev/null
 }
 
+# Kill any httpd still bound to the store port, even if the pidfile is stale
+# or missing (e.g. a failed/raced restart leaves one behind; if /tmp/appstore
+# is then recreated, the old process keeps a deleted cwd and 404s everything).
+kill_stale() {
+    # busybox httpd ignores SIGTERM: use SIGKILL so the port is actually freed.
+    for d in /proc/[0-9]*; do
+        [ -r "$d/cmdline" ] || continue
+        cmd=$("$BB" tr '\0' ' ' 2>/dev/null < "$d/cmdline") || continue
+        case "$cmd" in
+            *httpd*"0.0.0.0:$PORT"*) "$BB" kill -9 "${d#/proc/}" 2>/dev/null ;;
+        esac
+    done
+}
+
 case "$1" in
 start)
     if running; then
         echo "store: already running on :$PORT (pid $("$BB" cat "$PIDF"))"
         exit 0
     fi
+    kill_stale
+    "$BB" sleep 1
     "$BB" mkdir -p "$RT/run"
     : > "$EMPTY"
     cd "$RT" 2>/dev/null || cd /tmp
@@ -49,11 +65,12 @@ start)
     ;;
 stop)
     if running; then
-        "$BB" kill "$("$BB" cat "$PIDF")" 2>/dev/null
+        "$BB" kill -9 "$("$BB" cat "$PIDF")" 2>/dev/null
         echo "store: stopped"
     else
         echo "store: not running"
     fi
+    kill_stale
     "$BB" rm -f "$PIDF"
     ;;
 restart)

@@ -24,6 +24,8 @@ on your phone/PC or from the store channel on the TV.
     patchonly.sh      device script: patch libSecurity, start the store
     restore.sh        full PC-side chain: harness -> root -> patch -> install
     deploy.sh         bundle store/ (incl. reghelper + selector channel) and run restore.sh
+    reset.sh          reset the device to the stock state via the store self-update API
+    reset-device.sh   device-side script shipped by reset.sh
     reghelper.sh      build store/tools/reghelper.zip (registry helper channel)
     gizzy-demo.zip    example sideload package
 
@@ -41,11 +43,49 @@ the TV store channel from `selector/` into the bundle as
 `tools/gizzy-store.zip`, and the device's `setup.sh` syncs it into
 `library/gizzy-store.zip` and installs it into the dev slot — so a fresh
 device gets the daemon, helper and TV channel from one `./setup.sh` run.
+It also rebuilds the gated BBC Sounds 581836 persistence package
+(`webview/tools/build_pkg.py`) and uploads it with the matching desc cache;
+`patchonly.sh` stages `/nvram/plugins/581836.zip` + `/nvram/desc_cache.json.gz`
+and arms `persist:/poc_local`, so after the next reboot opening BBC Sounds
+re-roots the device PC-free (store daemon + TV channel restored).
 `BUNDLE_ONLY=1 ./deploy.sh` builds the bundle without running the chain.
+
+### Persisted device (gated BBC Sounds already staged)
+
+When `persist:/poc_local=1`, BBC Sounds loads its LOCAL `poc.html` and the PC
+dev bridge can never come up, so the PC cannot push files until the device
+re-roots itself.  `restore.sh` (and therefore `./setup.sh`) detects this: if
+the bridge does not answer, it waits for the device's own PC-free chain to
+bring up the dev-web mongoose on `:80` (digest `rokudev:rokudev`), reads the
+store token from `/nvram/appstore/token` through it, prints the store URL,
+token and `setup.log`/`install.log` tails, and exits 0 instead of hanging.
+The device chain runs `patchonly.sh` -> `setup.sh` -> `devweb.sh` ->
+`install_store.sh` (see `store/README.md` "Device-side pitfalls" for the
+htpasswd/SIGKILL/no-wget-T/setsid/PATH fixes that make this work after a
+factory reset).
 
 Then open `http://<device-ip>:18080/` and enter the PIN shown on the TV (or
 the token from `/nvram/appstore/token`). The port is stored in
 `/nvram/appstore/store.conf` (`PORT=...`).
+
+## Reset to stock
+
+With the store daemon running, `reset.sh` pushes a one-shot reset bundle
+through the store self-update API (`STORE_TOKEN=<token> ./reset.sh [ip]`;
+the token is also read from the newest `/tmp/restore.*/root.log`):
+
+- restores the stock BBC Sounds 581836 package + desc cache and a cleaned
+  BBC Sounds persist image (no `poc_local` / chain markers),
+- wipes `/nvram/appstore`, `/nvram/incoming/dev*`, `/nvram/tools`,
+  `/nvram/autostart`, `/nvram/tmp/pc_ip` and the dev/devlib registry,
+  persist, cookies and locale data,
+- **leaves `/nvram/system.conf.db` and `/nvram/CSOverride.json` alone** and
+  reboots gracefully with `/sbin/reboot`.
+
+Do not remove `/nvram/CSOverride.json` (`fw.plugins.syncall.always-fail=1`)
+or force-reboot while resetting: letting the boot-time plugin sync run on a
+mismatched state (or an unclean `/nvram` unmount) can drop the device into
+guided setup / factory reset.
 
 ## On-TV store channel
 

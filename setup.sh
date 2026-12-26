@@ -525,8 +525,34 @@ start() {
   echo
   if [ "$INSTALL_APPSTORE" = "True" ] &&
      curl -s -m 5 -o /dev/null "http://$DEVICE_IP:18080/"; then
-    say "rooted - store UI: http://$DEVICE_IP:18080/  terminal: python3 webview/tools/termsh.py"
-    say "after a reboot: re-run sudo $0 (dns hijack is already live; opening BBC Sounds re-triggers the chain)"
+    store_tok=""
+    rootlog=$(ls -t /tmp/restore.*/root.log 2>/dev/null | head -1 || true)
+    if [ -n "$rootlog" ]; then
+      store_tok=$(sed -n 's/^== store UI: .*token: \([0-9a-fA-F][0-9a-fA-F]*\).*/\1/p' "$rootlog" 2>/dev/null | tail -1 || true)
+    fi
+    # Persisted device: the PC-free chain ran (no PC root log).  devweb
+    # mongoose on :80 can read /nvram, so pull the token from there.
+    devweb_up=0
+    if curl -s -m 3 --digest -u rokudev:rokudev -o /dev/null \
+        "http://$DEVICE_IP/nvram/appstore/run/setup.log" 2>/dev/null; then
+      devweb_up=1
+      if [ -z "$store_tok" ]; then
+        store_tok=$(curl -s -m 3 --digest -u rokudev:rokudev \
+          "http://$DEVICE_IP/nvram/appstore/token" 2>/dev/null | tr -d '\r\n' || true)
+      fi
+    fi
+    term=""
+    if [ -n "$rootlog" ] && ! grep -q '=== SANDBOX-GONE' "$rootlog" 2>/dev/null; then
+      term="  terminal: python3 webview/tools/termsh.py"
+    fi
+    say "rooted - store UI: http://$DEVICE_IP:18080/  token: ${store_tok:-unknown}$term"
+    if [ "$devweb_up" = 1 ] && [ -z "$rootlog" ]; then
+      say "persisted device: the on-device chain ran (devweb :80 up; see /nvram/appstore/run/setup.log)"
+    elif [ -n "$rootlog" ] && grep -q 'persistence: staged gated' "$rootlog" 2>/dev/null; then
+      say "persistence: BBC Sounds 581836 staged - reboot the NowTV, then open BBC Sounds to re-root PC-free"
+    else
+      say "after a reboot: re-run sudo $0 (dns hijack is already live; opening BBC Sounds re-triggers the chain)"
+    fi
   else
     say "point the device DNS at $PC_IP, then open the target app"
   fi

@@ -178,6 +178,50 @@ is binary-safe; `wget --post-file` would truncate at the first NUL and the
 static busybox `httpd` has no reverse proxy support. If `curl` exists it is
 used as a fallback.
 
+## Device-side pitfalls (hard-won, do not regress)
+
+The device rootfs busybox (v1.35.0 static payload) and the PC-free chain have
+several traps that broke the persisted reroot repeatedly:
+
+- **Never pass `-T` to busybox `wget`** on the device: this build has no `-T`
+  option and segfaults (`rc=139`, core dump blocked in D state).  All device
+  `wget` calls must omit `-T`.
+- **`busybox httpd` ignores SIGTERM.**  Kill it with `kill -9` (`store.sh`
+  `kill_stale`/`stop`, `setup.sh` store-port scan).  Otherwise the old daemon
+  survives `rm -rf /tmp/appstore` and answers 404 forever while the new one
+  fails with `bind: Address already in use`.
+- **mongoose refuses to start without `/mongoose/.htpasswd`**
+  (`Failed to start Mongoose. Cannot open /mongoose/.htpasswd`).  A factory
+  reset wipes `/nvram/mongoose`; `devweb.sh` recreates it with the digest line
+  `rokudev:rokudev:<md5("rokudev:rokudev:rokudev")>` (the same user/realm/
+  password `dev_post` uses) before bind-mounting it into `/tmp/devroot`.
+- **Kill any mongoose on :80 before starting ours** (`devweb.sh` scans /proc
+  for `mongoose` and uses `kill -9`).  When `Developer/Installer` +
+  `Developer/Agree` are true at Application start, Application itself starts
+  a stock mongoose on :80 (chroot `/www`, no nopoly preload, 404 for /nvram);
+  ours must replace it.  The flags only enable Application's dev.zip watcher
+  and its own mongoose - they never start our dev web server.
+- **The PC-free chain runs with an empty environment**: `launcher.c` execs
+  `mtbl` with `envp=0`.  Pass `PATH=/usr/sbin:/usr/bin:/bin:/sbin` from the
+  launcher, export a full PATH in `patchonly.sh`/`setup.sh`/`devweb.sh`, and
+  use `$BB` applets (`$BB chroot`, `$BB setsid`) instead of bare commands
+  (`chroot` lives in `/usr/sbin`).
+- **Detached `setup.sh` must be `setsid`'d** (own session + root cgroup,
+  `patchonly.sh` does this): installing the dev channel presses ECP Home,
+  which closes the chain app and tears down the plugin sandbox/session.
+  Without setsid setup.sh dies before devweb/install_store and never reaches
+  `=== RECON-DONE`.
+- **Store restart order**: kill any httpd on the store port (`kill -9`), wait
+  for the port to be free, `rm -rf /tmp/appstore`, copy the runtime, then
+  `store.sh restart`; verify `http://127.0.0.1:18080/` with wget (no `-T`)
+  and retry once.  Also remove the `/tmp/appstore/run/httpd.pid` pidfile
+  before/after so `running()` cannot trust a stale pid.
+- **Dev-installer flags** (`setup.sh`): wrap `linkdbedit` in `timeout 15`;
+  write the flags before stopping Application and again after it is gone so
+  ConfigServer's exit flush cannot clobber the DB; stop Application with the
+  `/tmp/restart-application` marker so autostart relaunches it, then re-run
+  patch6 on the new pid.
+
 ## Deploy
 
 From the PC, with the dev harness / root chain active:
@@ -186,10 +230,23 @@ From the PC, with the dev harness / root chain active:
 
 `deploy.sh` zips `store/` and passes it as `/tmp/own/store.zip` to
 `restore.sh`; `patchonly.sh` unpacks it into the persistent `/nvram/appstore`
-after `patch6`, then runs `setup.sh` to materialize the real root's
-`/tmp/appstore` and start the daemon inside `chroot /proc/1/root`. A plain
-reboot needs a new root cycle (`restore.sh` without a package) to start the
-daemon again from the files already in `/nvram`.
+after `patch6`, then starts `setup.sh` detached in the real root namespace and
+root cgroup (log: `/nvram/appstore/run/setup.log`).  That matters because the
+dev-channel install closes the chain app (ECP Home), which tears down the
+plugin sandbox (`/tmp/own`, `/proc/1/root`) that holds the root shell;
+`setup.sh` must survive it to finish the install and print the store URL and
+token.  `setup.sh` materializes the real root's `/tmp/appstore` and starts the
+daemon inside `chroot /proc/1/root`.  On a factory-reset device it also sets
+`Developer/Installer` + `Developer/Agree` in `/nvram/system.conf.db` (the
+dev-installer watcher gate), restarts Application once, and re-runs patch6 on
+the new Application pid so the hasPerm bypass is still in place.  The same
+deploy also stages the gated
+BBC Sounds persistence package (`/nvram/plugins/581836.zip` +
+`/nvram/desc_cache.json.gz`) and arms `persist:/poc_local`, so after a reboot
+opening BBC Sounds runs the PC-free launcher, which re-runs `patchonly.sh` and
+`setup.sh` to start the daemon and reinstall the TV channel.  Without that
+package, a plain reboot needs a new root cycle (`restore.sh` without a
+package) to start the daemon again from the files already in `/nvram`.
 
 ## App data snapshots (registry helper)
 
