@@ -59,6 +59,9 @@ the bridge does not answer, it waits for the device's own PC-free chain to
 bring up the dev-web mongoose on `:80` (digest `rokudev:rokudev`), reads the
 store token from `/nvram/appstore/token` through it, prints the store URL,
 token and `setup.log`/`install.log` tails, and exits 0 instead of hanging.
+The wait retries up to 4 times: it waits for ECP to come back, polls devweb,
+and relaunches channel 581836 whenever it is not foreground (the chain
+occasionally trips the device watchdog, which reboots it).
 The device chain runs `patchonly.sh` -> `setup.sh` -> `devweb.sh` ->
 `install_store.sh` (see `store/README.md` "Device-side pitfalls" for the
 htpasswd/SIGKILL/no-wget-T/setsid/PATH fixes that make this work after a

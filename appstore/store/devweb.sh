@@ -78,13 +78,21 @@ $BB chmod 755 /tmp/devroot/cgi-bin/plugin_install /tmp/devroot/cgi-bin/plugin_in
 # and read by the store api at /www/cgi-bin/pkgs/dev.status).
 $BB mkdir -p /www/cgi-bin/pkgs /tmp/devroot/cgi-bin/pkgs
 mount --bind /www/cgi-bin/pkgs /tmp/devroot/cgi-bin/pkgs
-# kill any old mongoose BY PID, then start ours on :80
+# kill any old mongoose BY PID, then start ours on :80.  Try SIGTERM first
+# (mongoose exits cleanly: "Exiting on signal ..."), then SIGKILL leftovers:
+# Application's stock dev-installer mongoose is managed by Application, and
+# killing it abruptly may upset the APIBroker.
 for d in /proc/[0-9]*; do
   p=${d#/proc/}
   cmd=$(tr '\0' ' ' 2>/dev/null < "$d/cmdline") || continue
-  case "$cmd" in *mongoose*) step "kill $p $cmd"; kill -9 "$p" 2>/dev/null;; esac
+  case "$cmd" in *mongoose*) step "kill $p $cmd"; kill "$p" 2>/dev/null;; esac
 done
 sleep 1
+for d in /proc/[0-9]*; do
+  p=${d#/proc/}
+  cmd=$(tr '\0' ' ' 2>/dev/null < "$d/cmdline") || continue
+  case "$cmd" in *mongoose*) kill -9 "$p" 2>/dev/null;; esac
+done
 start_mongoose() {
   LD_PRELOAD=/tmp/nopoly.so $BB setsid /bin/busybox sh -c \
     'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; exec /bin/busybox chroot /tmp/devroot /bin/mongoose -r /cgi-bin -p 80 -g /mongoose/.htpasswd -R rokudev -C "/cgi-bin/plugin_install$|/cgi-bin/plugin_inspect$|/cgi-bin/plugin_package$|/cgi-bin/plugin_swup$|/cgi-bin/plugin_voice$" -u app -z 300000' \

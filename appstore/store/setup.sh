@@ -88,8 +88,17 @@ prune_store() {
     done
     # Old appwatch tarballs (unused; registry snapshots are registry.json).
     "$BB" rm -f "$DATA"/data/*/snap-*.tar 2>/dev/null
-    # Old/rotated logs; trim oversized current logs to 64 KB.
-    "$BB" rm -f "$RUN"/*.prev.log "$RUN/kmsg.log.1" "$RUN/switch.status" 2>/dev/null
+    # Old/rotated logs; trim oversized current logs to 64 KB.  Keep the
+    # previous run's hang/heartbeat/kernel logs: if a chain run ends in a
+    # watchdog reboot they are the only evidence of why (trimmed below).
+    for f in "$RUN"/*.prev.log; do
+        [ -f "$f" ] || continue
+        case "${f##*/}" in
+            hang.prev.log|hb.prev.log|kmsg.prev.log) continue ;;
+        esac
+        "$BB" rm -f "$f" 2>/dev/null
+    done
+    "$BB" rm -f "$RUN/kmsg.log.1" "$RUN/switch.status" 2>/dev/null
     for f in "$RUN"/*.log; do
         [ -f "$f" ] || continue
         sz=$("$BB" wc -c < "$f" 2>/dev/null)

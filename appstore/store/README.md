@@ -196,11 +196,17 @@ several traps that broke the persisted reroot repeatedly:
   `rokudev:rokudev:<md5("rokudev:rokudev:rokudev")>` (the same user/realm/
   password `dev_post` uses) before bind-mounting it into `/tmp/devroot`.
 - **Kill any mongoose on :80 before starting ours** (`devweb.sh` scans /proc
-  for `mongoose` and uses `kill -9`).  When `Developer/Installer` +
-  `Developer/Agree` are true at Application start, Application itself starts
-  a stock mongoose on :80 (chroot `/www`, no nopoly preload, 404 for /nvram);
-  ours must replace it.  The flags only enable Application's dev.zip watcher
-  and its own mongoose - they never start our dev web server.
+  for `mongoose`, sends SIGTERM first - mongoose exits cleanly - waits 1s,
+  then SIGKILLs leftovers).  When `Developer/Installer` + `Developer/Agree`
+  are true at Application start, Application itself starts a stock mongoose
+  on :80 (chroot `/www`, no nopoly preload, 404 for /nvram); ours must
+  replace it.  The flags only enable Application's dev.zip watcher and its
+  own mongoose - they never start our dev web server.  Killing the stock
+  mongoose abruptly with SIGKILL may upset Application's APIBroker.
+- **Keep the previous run's diagnostic logs**: `prune_store` deliberately
+  keeps `hang.prev.log`, `hb.prev.log` and `kmsg.prev.log` (trimmed to
+  64 KB).  If a chain run ends in a watchdog reboot they are the only
+  evidence of why.
 - **The PC-free chain runs with an empty environment**: `launcher.c` execs
   `mtbl` with `envp=0`.  Pass `PATH=/usr/sbin:/usr/bin:/bin:/sbin` from the
   launcher, export a full PATH in `patchonly.sh`/`setup.sh`/`devweb.sh`, and

@@ -57,14 +57,55 @@ if [ $ok != 1 ]; then
   # so the dev bridge never comes up: the device runs the PC-free chain by
   # itself (patch6 -> setup.sh -> devweb mongoose :80 -> install_store).  Wait
   # for that chain's devweb server and report its result instead of hanging.
+  # The chain occasionally trips the device watchdog (reboot), so wait for ECP
+  # to come back, relaunch the channel when it is not foreground, and retry.
   echo "== no PC dev bridge: device is persisted, waiting for its PC-free chain"
+  APPID=${APP:-581836}
   devweb_up=0
-  for i in $(seq 1 75); do
-    if curl -s -m 3 --digest -u rokudev:rokudev -o /dev/null \
-        "http://$DEV/nvram/appstore/run/setup.log" 2>/dev/null; then
-      devweb_up=1; break
+  attempt=0
+  while [ $attempt -lt 4 ] && [ $devweb_up = 0 ]; do
+    attempt=$((attempt + 1))
+    up=0
+    for i in $(seq 1 30); do
+      if [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' \
+          "http://$DEV:8060/query/device-info" 2>/dev/null)" = 200 ]; then
+        up=1; break
+      fi
+      sleep 2
+    done
+    if [ $up = 0 ]; then
+      echo "== device not answering ECP (attempt $attempt)"
+      continue
     fi
-    sleep 2
+    relaunched=0
+    for i in $(seq 1 45); do
+      if curl -s -m 3 --digest -u rokudev:rokudev -o /dev/null \
+          "http://$DEV/nvram/appstore/run/setup.log" 2>/dev/null; then
+        devweb_up=1; break
+      fi
+      if [ $relaunched = 0 ] && [ $i -ge 8 ]; then
+        act=$(curl -s -m 3 "http://$DEV:8060/query/active-app" 2>/dev/null |
+          sed -n 's:.*<app id="\([^"]*\)".*:\1:p' | head -1)
+        if [ -n "$act" ] && [ "$act" != "$APPID" ]; then
+          echo "== relaunching channel $APPID (foreground: $act)"
+          curl -s -m 8 -o /dev/null -X POST \
+            "http://$DEV:8060/launch/$APPID" 2>/dev/null
+          relaunched=1
+        fi
+      fi
+      sleep 2
+    done
+    if [ $devweb_up = 0 ]; then
+      echo "== PC-free chain not up yet (attempt $attempt)"
+      # If the channel is not foreground (e.g. the chain ended or the device
+      # rebooted), relaunch it for the next attempt.
+      act=$(curl -s -m 3 "http://$DEV:8060/query/active-app" 2>/dev/null |
+        sed -n 's:.*<app id="\([^"]*\)".*:\1:p' | head -1)
+      if [ -n "$act" ] && [ "$act" != "$APPID" ]; then
+        curl -s -m 8 -o /dev/null -X POST \
+          "http://$DEV:8060/launch/$APPID" 2>/dev/null
+      fi
+    fi
   done
   if [ $devweb_up = 1 ]; then
     tok=$(curl -s -m 3 --digest -u rokudev:rokudev \

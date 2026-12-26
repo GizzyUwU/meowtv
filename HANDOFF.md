@@ -1215,3 +1215,35 @@ started the store daemon but never installed the dev channel.
 7. Rebuild the gated package (`python3 webview/tools/build_pkg.py --device IP`)
    after touching patchonly.sh/launcher.c/payloads; rebuild the store bundle
    via `./appstore/deploy.sh` (or `BUNDLE_ONLY=1`) after touching store/*.sh.
+
+## PC setup.sh on persisted devices: reboot-resilient wait (2026-12-26 ~01:12)
+
+- User report: "setup.sh always seems to fail but persistence hits then it
+  can get appstore".  Reproduced: `appstore/deploy.sh` on a persisted device
+  waits for the dev bridge (never comes up), enters the persisted branch, and
+  polls devweb :80 for 150s; if the chain run trips the device watchdog
+  (reboot), the poll times out and deploy exits 1, so setup.sh reports
+  "appstore deploy failed" - then the device's own chain installs the store
+  on a later launch.
+- Fixes:
+  - appstore/restore.sh persisted branch: up to 4 attempts.  Each attempt
+    waits for ECP (:8060 device-info 200), then polls devweb :80 (digest
+    rokudev:rokudev) for 90s, and relaunches channel 581836 when the channel
+    is not foreground (e.g. after a reboot or when the chain ended).  On
+    success prints the store token (from /nvram/appstore/token), setup.log
+    and install.log tails and exits 0.
+  - appstore/store/devweb.sh: kills old mongoose (including Application's
+    stock dev-installer mongoose on :80) with SIGTERM first (mongoose exits
+    cleanly: "Exiting on signal ..."), waits 1s, then SIGKILLs leftovers.
+  - appstore/store/setup.sh: prune_store keeps the previous run's
+    hang.prev.log, hb.prev.log and kmsg.prev.log (trimmed to 64 KB) so a
+    chain run that ends in a watchdog reboot leaves its evidence for the next
+    run.
+- Verified on device <device-ip> (token <store-token>):
+  `DEVICE_IP=<device-ip> KEEP_ROOT_LISTENER=1 ./deploy.sh` on the persisted
+  device exits 0 and prints the token + setup.log (devweb: kill stock
+  mongoose, :80 LISTEN, install attempt 1 "Install Success.", RECON-DONE) +
+  install.log; store 200, devweb 200, dev channel installed afterwards.
+  Also observed the chain reboot once (deploy timed out) and once clean on the
+  same build; the new wait relaunches BBC Sounds after the reboot and
+  succeeds.
