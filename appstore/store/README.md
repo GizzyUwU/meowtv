@@ -83,6 +83,10 @@ and are never copied to /tmp.
                                                     snapshots + devlib.name)
     GET  /cgi-bin/api/fetch?b64=<base64url url>&name=<pkg>&t=...
                                                     (device downloads http:// URL)
+    GET  /cgi-bin/api/mirror?t=...                  (Miracast sink diagnostics:
+                                                    helper status/log, wfd-device,
+                                                    lease IP, stations, wpa, cfg)
+    POST /cgi-bin/api/mirrorctl?op=restart&t=...    (restart mirror-sink helper)
 
 Loopback is NOT blanket-trusted: a sideloaded app runs on this device and can
 call `127.0.0.1:18080` too. Only the actions the on-TV store channel and the

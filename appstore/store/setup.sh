@@ -448,9 +448,11 @@ done
 [ -f "$DATA/slotwatch.sh" ] && "$BB" cp -f "$DATA/slotwatch.sh" "$RT/slotwatch.sh"
 [ -f "$DATA/appwatch.sh" ] && "$BB" cp -f "$DATA/appwatch.sh" "$RT/appwatch.sh"
 [ -f "$DATA/switchapp.sh" ] && "$BB" cp -f "$DATA/switchapp.sh" "$RT/switchapp.sh"
+[ -f "$DATA/bin/mirror-sink" ] && "$BB" cp -f "$DATA/bin/mirror-sink" "$RT/bin/mirror-sink"
 "$BB" cp -r "$DATA/www" "$RT/www"
 "$BB" rm -f "$RT/www/cgi-bin/rootcmd" "$RT/www/cgi-bin/pocarm" 2>/dev/null
 "$BB" chmod 755 "$RT/bin/busybox" "$RT/store.sh" "$RT/www/cgi-bin/api" "$RT/slotwatch.sh" "$RT/switchapp.sh" 2>/dev/null
+[ -f "$RT/bin/mirror-sink" ] && "$BB" chmod 755 "$RT/bin/mirror-sink" 2>/dev/null
 
 # Start inside the real root namespace (chroot to /proc/1/root).
 step "store restart"
@@ -571,6 +573,42 @@ if [ "$NEED_DEV" = 1 ]; then
     fi
 fi
 
+# --- screen mirroring (Miracast sink) ----------------------------------------
+# The NowTV brand hides Miracast and the box ships without Miracast/EnabledNew,
+# so the firmware does not offer its Wi-Fi Direct group to a phone.  These
+# rows make the firmware start the Wi-Fi Direct GO with the WFD sink IE; the
+# mirror-sink helper in this bundle keeps the Roku P2P pairing window open for
+# a Miracast source (peripheral type 31) and implements the sink itself (RTSP
+# M1-M7 + RTP -> live HLS for the Screen Mirror channel).
+ensure_miracast_cfg() {
+    need=0
+    for kv in "Miracast/Enabled=true" "Miracast/Permitted=true" "Miracast/EnabledNew=true" "Miracast/EnabledMode=allow-all"; do
+        k=${kv%%=*}; v=${kv#*=}
+        cur=$("$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -g "$k" 2>/dev/null | "$BB" tr -d '\r\n')
+        [ "$cur" = "$v" ] || need=1
+    done
+    if [ "$need" = 1 ]; then
+        step "enabling Miracast sink config"
+        for kv in "Miracast/Enabled=true" "Miracast/Permitted=true" "Miracast/EnabledNew=true" "Miracast/EnabledMode=allow-all"; do
+            k=${kv%%=*}; v=${kv#*=}
+            "$BB" timeout 15 "$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -s "$k" "$v" >/dev/null 2>&1
+        done
+    fi
+}
+ensure_miracast_cfg
+
+# Miracast sink helper: answers the phone's RTSP/WFD handshake on the Wi-Fi
+# Direct interface and publishes the stream as live HLS on 127.0.0.1:8899.
+if [ -x "$RT/bin/mirror-sink" ]; then
+    kill_pidfile "$RUN/mirror.pid" mirror-sink
+    "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
+        /tmp/appstore/bin/busybox sh -c \
+        'HLS_DIR=/tmp/mirror HTTP_PORT=8899 RTP_PORT=1028 exec /tmp/appstore/bin/mirror-sink >> /tmp/appstore/run/mirror.log 2>&1' \
+        >/dev/null 2>&1 < /dev/null &
+    echo $! > "$RUN/mirror.pid" 2>/dev/null
+    step "mirror sink started"
+fi
+
 # Slot watcher: restores donor channel packages after temporary launches.
 if [ -f "$RT/slotwatch.sh" ]; then
     kill_pidfile "$DATA/run/slotwatch.pid" slotwatch.sh
@@ -598,6 +636,15 @@ if [ -f "$DATA/tools/gizzy-store.zip" ]; then
     fi
     # The library copy is what install_store.sh uses; drop the bundle copy.
     "$BB" rm -f "$DATA/tools/gizzy-store.zip" 2>/dev/null
+fi
+# Screen Mirror channel (Miracast viewer) ships as tools/mirror.zip.
+if [ -f "$DATA/tools/mirror.zip" ]; then
+    if ! "$BB" cmp -s "$DATA/tools/mirror.zip" "$DATA/library/mirror.zip"; then
+        "$BB" cp -f "$DATA/tools/mirror.zip" "$DATA/library/mirror.zip" 2>/dev/null
+        "$BB" rm -f "$DATA/icons/mirror.zip" "$DATA/icons/mirror.zip.ct" 2>/dev/null
+        echo "== screen mirror channel updated from bundle"
+    fi
+    "$BB" rm -f "$DATA/tools/mirror.zip" 2>/dev/null
 fi
 
 # The dev channel is pruned at boot, so reinstall the TV store channel after

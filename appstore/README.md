@@ -20,6 +20,9 @@ on your phone/PC or from the store channel on the TV.
     store/            the device-side daemon + web UI (see store/README.md)
     selector/         the on-TV store channel (SceneGraph): app list, posters,
                       and a per-launch PIN that unlocks the web UI
+    (../screen-mirror) Miracast sink helper + Screen Mirror channel (sibling
+                      dir, MIRROR_DIR override); bundled as bin/mirror-sink +
+                      tools/mirror.zip
     selector.sh       build the selector package (and upload it if STORE_TOKEN)
     patchonly.sh      device script: patch libSecurity, start the store
     restore.sh        full PC-side chain: harness -> root -> patch -> install

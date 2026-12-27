@@ -1865,3 +1865,232 @@ mechanism, verified live on <device-ip>:
   hosts resolved); BBC Sounds ran the PC-free chain (new package + new
   patchonly; match_desc_cache no-op as expected), store 200, devweb 200,
   install attempt 1 "Install Success.", RECON-DONE.
+
+## Screen mirror latency: live player flags do not reach the running player (2026-12-26 ~18:40)
+
+- User allowed live-only ConfigService overrides (set during the stream,
+  restored when the stream/app ends) to try to cut the ~1.8 s Roku player
+  lag.  Implemented + tested on device (synthetic WFD source, lag sampled
+  via /status `srcpts - pos`).
+- Result: overrides are applied during the stream and reset cleanly after
+  (`ConfigService -lo` shows only the two SWUP flags afterwards; a fresh
+  `ConfigService -gs` process does see the override values while active),
+  but playback lag is unchanged (~1.8-2.5 s, same as baseline) with
+  fw.mp.liveprebufferinglimit=10, fw.mp.min-frontbuffer=10,
+  fw.mp.max-buffer-level=1, fw.mp.prebufdurationlimit=1000,
+  fw.mp.mp4.vprebufdur=1, fw.mp.prebuff-duration.params.live=max_value=500,
+  even when the Screen Mirror channel creates a fresh Video node only after
+  the overrides are set (rules out player-session timing).
+- Why: the running Application/media player reads ConfigService through its
+  in-process snapshot (libConfiguration: "KVPersistentConfiguration ...
+  already loaded, values are not being reloaded"); overrides written to the
+  ConfigService/Overrides row after Application start are not re-read.
+  libMediaPlayer does read the keys per playback (ProgMediaPlayer reads
+  fw.mp.liveprebufferinglimit, default 40000 ms, at open;
+  fw.mp.prebuff-duration.algo.live is an int, params.live is a
+  "k=v,k=v" string with base/exponent/rate_window/ratio_window/max_value/
+  slope/wait_chunks/wait_content/chunk_shortage/fresh_only/wait_beta), but
+  only from the stale snapshot.  Making them apply needs an Application
+  restart/reboot (loses root; out of scope).
+- Tuning plumbing removed from mirror/mirror-sink: it no longer touches
+  ConfigService at all (verified overrides stay SWUP-only mid-stream).
+  Screen Mirror channel restored to the static-Video version that worked.
+- Side observation: if the channel sits on "Waiting for a phone or PC..."
+  until the Roku screensaver (NOW Screensaver) kicks in, the channel's poll
+  loop is throttled to ~every 7-10 s and the mirror does not start until the
+  screensaver is dismissed (Home + relaunch Screen Mirror).
+
+## Screen mirror lag metric corrected + catch-up hack tested (2026-12-26 ~19:20)
+
+- The old lag metric `srcpts - pos` was wrong: Roku's Video.position is
+  relative to the first PTS the player received, so the old number included
+  `p0` = source PTS at /live.ts subscribe (~1.3-1.5 s in tests).
+  mirror-sink now reports `p0` in /status (srcpts at subscribe, logged as
+  "live.ts subscribe at srcpts N ms").  True display lag = srcpts - pos - p0.
+- Measured on synthetic rig (test_cbr.ts): old metric median ~1.79 s,
+  corrected lag median ~0.25 s (p10 ~-0.16 s, min -0.3 s; negative values
+  are pos extrapolation/rounding).  With content.live=true the Roku player
+  starts playback at the live edge of its buffer (first pos jumps to ~2.8 s
+  right at start) and stays ~0.2-0.3 s behind the source PTS.  The "1.8 s
+  player prebuffer floor" from earlier sessions was the p0 join offset, not
+  buffer delay; the 8 Mbps null padding already removed the real buffer.
+- Catch-up hack implemented and tested (rewrite PES PTS/DTS + TS PCR by
+  +1000 ms on forwarded /live.ts packets, triggered by /catchup?ms=1000):
+  the player jumped ~2.5 s forward (1.4 s ahead of the source PTS), froze
+  ~1.7 s until the source caught up, then resumed at the same ~0.25 s lag.
+  No gain, visible stall.  Hack code and /catchup removed again; p0
+  telemetry kept.
+- Remaining perceived lag is phone capture/encode + Wi-Fi + Roku decode/
+  display (~0.2-0.5 s), not something the sink can cut further.
+
+## Live-TS padding bitrate sweep with corrected lag metric (2026-12-26 ~20:00)
+
+- LIVE_TS_BPS is now a runtime env var on mirror-sink (default 8 Mbps) and
+  `mirrorctl?op=restart&bps=N` passes it (store api); startup log prints
+  `live_bps=N`.  Swept on the synthetic rig (test_cbr.ts, ~0.75 Mbps video,
+  true lag = srcpts - pos - p0 at pos updates, median):
+    8 Mbps: 166 ms (min -11)      6 Mbps: 149 ms (min -96)
+    4 Mbps: -7 / -52 ms (2 runs)  3.5 Mbps: 356 ms (min 15)
+    3 Mbps: 463 ms (min 356)      2 Mbps: 1593 ms (min 1323)
+  (negative = player position slightly ahead of the latest video PES PTS;
+  pos is reported once per second so values carry up to ~1 s staleness)
+- Below ~4 Mbps the player's byte-based read-ahead fills with real video
+  again and the buffer grows back (1.6 s at 2 Mbps).  4-8 Mbps all hold the
+  live edge for a 0.75 Mbps stream, but a real phone can send 4-8+ Mbps, so
+  the default stays 8 Mbps (padding disappears once video bitrate reaches
+  the cap).  No change to the default; the env knob stays for diagnostics.
+
+## Padding default decision (2026-12-26 ~20:10)
+
+- Decision: keep LIVE_TS_BPS default at 8 Mbps (no code change beyond the
+  runtime knob).  Rationale: the 4 Mbps vs 8 Mbps difference (median -7/-52
+  vs 166 ms) is inside the 1 Hz Video.position sampling noise (pos is
+  reported once per second with up to ~1 s staleness) and contradicts the
+  byte-buffer model (higher fill rate should shrink buffered video time,
+  N/R).  A 4 Mbps cap also sits just above the measured knee (3.5 Mbps
+  already 356 ms, 3 Mbps 463 ms), so a phone streaming at 3-4 Mbps would
+  get little/no padding and land in the slow zone, whereas 8 Mbps pads all
+  phones below 8 Mbps to the tight operating point and matches the value
+  validated with the real phone.  The env knob / mirrorctl bps param remain
+  for per-phone testing.
+
+- Follow-up: user chose 6 Mbps.  Default in Cfg::from_env is now
+  LIVE_TS_BPS=6000000 (deployed, helper log live_bps=6000000).  Synthetic
+  re-check at 6 Mbps: true lag at pos updates median -36 ms (min -383,
+  max 55), all-samples median 319 ms, old metric median 2100 ms.
+
+## Default padding -> 4.5 Mbps + real-phone observation (2026-12-26 ~20:30)
+
+- Default LIVE_TS_BPS is now 4500000 (deployed; helper restarted with no
+  bps override -> live_bps=4500000).
+- During the deploy the user's phone (9e:73:b1:49:97:c5) was mirroring with
+  the Screen Mirror channel open for ~67 s on the new build.  Telemetry:
+  source stream ~1.34 Mbps (bytes counter), phone PTS advances 1.00x wall
+  time, padding to 4.5 Mbps active.
+- Corrected lag on the real phone (srcpts - pos - p0 at pos updates):
+  1367 ms and 1868 ms (two valid samples before the channel closed), i.e.
+  ~1.4-1.9 s, versus ~0.0-0.35 s on the synthetic rig at the same padding.
+  pos is reported at 1 Hz (up to ~1 s staleness), so the real lag is likely
+  ~0.5-1.9 s.  The phone stream has something extra the test TS does not
+  (candidates: audio/video PES PTS offset from phone audio encoder delay,
+  long GOP/keyframe wait, VBR peaks, PES layout).  Not investigated yet.
+
+- 4.5 Mbps check: first synthetic run right after relaunching the channel
+  showed ~6 s lag (looks like the channel's TS->HLS fallback/cold start, not
+  padding: helper was live_bps=4500000 and /live.ts throughput ~4.5 Mbps);
+  two follow-up runs on the same helper: true lag at pos updates median
+  340 ms (min -42, max 456), all-samples median 703 ms.  In line with the
+  4-6 Mbps zone (0-0.35 s).
+
+## Real-phone lag cause found + fixed: padding gap after I-frames (2026-12-26 ~21:10)
+
+- Real phone (9e:73:b1:49:97:c5) mirroring on 4.5 Mbps build: true lag
+  (srcpts - pos - p0 at pos updates) median ~1.7 s (range 1.4-2.1 s),
+  vs 0.2-0.35 s on test_cbr.ts.  Phone TS inspected via /live.m3u8
+  segments: 30 fps H.264, 1 s GOP with in-band SPS/PPS, no B-frames,
+  AAC-LC 21.3 ms, A/V PTS offset -28 ms, PCR on separate PID 4096 in sync
+  with video PTS (median 17 ms), PTS base ~88,086 s.  Very VBR: 64 KB
+  IDR every second, P-frames ~269 B median.  Source ~1.0-1.3 Mbps.
+- Repro: saved 3 phone segments, looped them to 60 s (phone_loop.ts) and
+  streamed via fake_phone.py: lag median 1526 ms (min 1357) at 4.5 Mbps ->
+  content shape is the cause (not Wi-Fi/RTSP).  Zero-based PTS copy
+  (phone_loop0.ts) still 1632 ms -> PTS base not the cause.
+- Cause: in rtp_loop the padding budget went negative by the size of the
+  64 KB I-frame burst (~-60 KB) and took ~120 ms to recover, so the padded
+  stream paused after every keyframe.  The Roku player reacted by holding
+  ~1.7 s of buffer.
+- Fix: clamp pad_budget at -188 after subtracting the payload
+  (`pad_budget = (pad_budget - out.len()).max(-188.0)`), so padding resumes
+  with the very next packet after a burst.  Measured on phone_loop0.ts:
+  median -516 ms at 4.5 Mbps (min -755, max -286), -442 ms at 8 Mbps
+  (min -706); test_cbr control -443 ms (negative = player pos ahead of the
+  latest video PES PTS, same as before).  Default LIVE_TS_BPS back to
+  8 Mbps (user asked); helper restarted with live_bps=8000000.
+- Regression fixture: /tmp/mirror-test/phone_loop0.ts +
+  /tmp/roku-poc/mcast/join_stream_phone0.sh (recreate from /live.m3u8
+  segments while a phone streams).
+
+## Live-TS lag root cause: forwarded PTS base vs Roku live-edge startup (2026-12-26 ~21:40)
+
+- Real-phone lag (~1.3-2 s) was NOT the PCR PID (earlier conclusion was
+  confounded: the `-mpegts_start_pid 4113 -mpegts_pcr_pid 4096` ffmpeg
+  remux had garbage PCR values and the zero-based loop file had audio PTS
+  wrapped near 2^33).  Rebuilt faithful phone loop fixtures:
+  /tmp/mirror-test/phone_loop2f.ts (continuous CCs, video PTS 10.0 s,
+  audio 9.933 s, PCR on PID 4096) via /tmp/build_loop.py.
+- Rig sweep on a good ffmpeg remux (PCR on video PID, PTS/PCR in sync):
+  the Roku player jumps to the live edge at startup (lag ~0/-0.7 s) ONLY
+  when the PTS it sees at/after subscribe is small: video PTS start
+  1.467 s -> good; 3.0 s -> good; 5.0 / 7.0 / 10.0 s -> bad (+1.7-2.6 s,
+  plays from first buffered keyframe).  Delaying the channel subscribe on
+  the 1.467 s stream until p0=9.17 s also flips it to bad (+2.0 s) -> the
+  trigger is the PTS value at subscribe, not the stream start.
+- mirror-sink had been normalizing forwarded PTS/PCR to start at 10 s
+  (`pts normalized: -N ms`), which puts the subscribe point (~1.5 s in)
+  at ~11.5 s -> always in the bad zone.  Changed the normalization target
+  from 10 s to 0.5 s (rtp_loop first_ts_90k shift).  phone_loop2f on the
+  rig: +2077 ms -> +564 ms median.
+- Also kept: PCR relocation from the phone's separate PID 4096 onto the
+  video PID (PMT PCR_PID patched, orphan PID 4096 packets replaced by
+  nulls), the 5 ms 8 Mbps pacer, and the pad-budget floor (pacer).
+  (PCR relocation alone did not fix the lag; the PTS base was the cause.)
+- Real phone (9e:73:b1:49:97:c5) on the new build (norm 0.5 s):
+  true-lag metric srcpts-pos-p0 median -830 ms (range -1046..-13) vs
+  +1332 ms (1132-1600) on the pad-floor build.  Player now starts at the
+  live edge (pos tracks elapsed-since-subscribe + ~0.3 s) instead of the
+  first IDR after subscribe.  ~2 s metric improvement.
+- Remaining: audio-PES layout / PES flags difference between raw phone
+  stream and ffmpeg remux accounts for ~0.5-1 s on the rig (fflike variant
+  +464 ms vs remux -711 ms); not isolated (audio regrouping was the next
+  candidate).  User confirmed real-phone mirroring feels much better.
+- Regression fixtures kept: /tmp/mirror-test/phone_loop2f.ts (rebuild with
+  /tmp/build_loop.py from /tmp/phoneseg2/seg4[6-8].ts) and
+  /tmp/roku-poc/mcast/join_stream_phone2f.sh.
+
+## Chasing the last lag: pos origin, diagnostics, direct forwarding, 24 Mbps (2026-12-26 ~22:10)
+
+- Added /status diagnostics: fwdpts (latest forwarded video PES PTS ms in the
+  shifted timeline) and fwd0 (first forwarded video PES PTS after the
+  current /live.ts subscriber connected; reset on subscribe before the
+  subscriber is added).  /status GETs are no longer logged (they flooded the
+  log).  PTS_START_MS env (mirrorctl?op=restart&pts=N) sets the forwarded
+  timeline start (default 500 ms).
+- Determined Video.position semantics on the live-edge (small-PTS) path:
+  pos tracks the ABSOLUTE forwarded PTS (origin ~0): PTS_START_MS 500 vs
+  3000 shifted pos by the same 2.5 s while fwd-pos stayed ~1.4 s.  In the
+  old large-PTS path pos was relative to the first received PTS (origin
+  ~fwd0).  So on the good path true lag behind the forwarded edge is
+  fwdpts - pos (~1.0-1.3 s at 24 Mbps; 1.3-1.7 s at 8 Mbps; 1.9 s for the
+  ffmpeg remux control), i.e. the Roku player still holds ~1 s (GOP/buffer).
+- Removed the 5 ms pacer: live TS is forwarded immediately per RTP payload
+  with the pad-budget floor (nulls fill gaps at LIVE_TS_BPS).  Neutral to
+  slightly better on the rig (removes up to ~120 ms burst queueing).
+- LIVE_TS_BPS default now 24000000 (was 8000000).  Rig fwd-pos medians
+  (phone_loop2f, direct, 0.2 s channel poll): 8M 1317/1300, 16M 1186,
+  24M 1019/1335/1066, 32M 1241, 40M 1037.  Run-to-run noise ~±300 ms plus
+  occasional ~2 s startup outliers (player lands on an older keyframe;
+  longer startup el~4 s).
+- Channel Timer poll duration was temporarily 0.2 s for pos traces and is
+  back to 1 s (mirror.zip reinstalled).
+- Real-phone session on the previous build (norm 0.5 s + PCR rewrite +
+  pacer 8M): old metric srcpts-pos-p0 median -830 ms (range -1046..-13),
+  pos tracked elapsed-since-subscribe (~live edge); user: "feels much
+  better now".  New build (direct + 24M) awaits real-phone comparison.
+
+## Final real-phone measurement on direct + 24 Mbps build (2026-12-26 ~23:30)
+
+- Real phone (9e:73:b1:49:97:c5) on the direct-forwarding + 24 Mbps build:
+  fwdpts-pos at pos updates median 1263 ms (898-1504), old metric
+  srcpts-pos-p0 median -1047 ms (-1412..-806).  Same as the pacer/8 Mbps
+  build (~-830 old metric) -> direct forwarding + 24M is neutral on the
+  real phone; user: "feels same as before" then "Leave it here, feels fine".
+- Real phone stream shape confirmed from /live.m3u8 segment: 1 s segments
+  ~168 KB (~1.34 Mbps), 30 fps, 30 frames/segment (1 s GOP), audio PES 21 ms
+  (47/s), A/V offset -29 ms, PCR on 4096 rewritten to video PID in
+  forwarded stream.  Matches phone_loop2f.ts fixture.
+- Remaining ~1.2 s is the Roku player's own live buffering / GOP margin
+  (not isolated further; CBR/remux rig comparison was skipped per user).
+- Final device state: store selfupdate installed, mirror-sink running with
+  defaults live_bps=24000000 pts_start=500 (direct forwarding, PCR on video
+  PID, 0.5 s PTS normalization), Screen Mirror channel (mirror.zip) with
+  1 s status poll installed in devlib.

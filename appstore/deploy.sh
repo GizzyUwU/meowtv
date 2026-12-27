@@ -19,6 +19,16 @@ SEL=$(mktemp /tmp/selector.XXXXXX.zip)
 # Keep the bundled registry helper current.
 "$AP/reghelper.sh" >/dev/null || exit 1
 
+# Screen mirroring: build the Miracast sink helper (store/bin/mirror-sink) and
+# the Screen Mirror channel (mirror.zip, bundled as tools/mirror.zip).  The
+# Screen Mirror app lives in its own directory next to this repo
+# (../screen-mirror); set MIRROR_DIR to point somewhere else.
+MIRROR_DIR="${MIRROR_DIR:-$AP/../../screen-mirror}"
+[ -x "$MIRROR_DIR/build.sh" ] || MIRROR_DIR="$AP/../mirror"
+if [ -x "$MIRROR_DIR/build.sh" ]; then
+    ROKU_POC="$AP/.." "$MIRROR_DIR/build.sh" >/dev/null || exit 1
+fi
+
 # Refresh the gated BBC Sounds (581836) persistence package with the current
 # payloads + patchonly.sh.  patchonly.sh / setup.sh stage it on the device so
 # BBC Sounds becomes the PC-free reroot wrapper after the next boot
@@ -38,9 +48,9 @@ else
 fi
 [ -f "$GDSC" ] || GDSC=""
 
-python3 - "$ZIP" "$AP/store" "$SEL" "$AP/selector" "$GATED" "$GDSC" <<'PY'
+python3 - "$ZIP" "$AP/store" "$SEL" "$AP/selector" "$GATED" "$GDSC" "$MIRROR_DIR/mirror.zip" <<'PY'
 import os, sys, zipfile
-out, root, selout, selroot, gated, desc = sys.argv[1:7]
+out, root, selout, selroot, gated, desc, mirror = sys.argv[1:8]
 with zipfile.ZipFile(selout, "w", zipfile.ZIP_DEFLATED) as z:
     for dp, dn, fn in os.walk(selroot):
         dn.sort()
@@ -58,10 +68,12 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             p = os.path.join(dp, f)
             z.write(p, os.path.relpath(p, root))
     z.write(selout, "tools/gizzy-store.zip")
+    if mirror and os.path.exists(mirror):
+        z.write(mirror, "tools/mirror.zip")
     for extra in (gated, desc):
         if extra and os.path.exists(extra):
             z.write(extra, os.path.basename(extra))
-print("== bundled %s (with tools/gizzy-store.zip + persistence package)" % out)
+print("== bundled %s (with tools/gizzy-store.zip + tools/mirror.zip + persistence package)" % out)
 PY
 rm -f "$SEL"
 
