@@ -14,6 +14,8 @@
 #   onboot.conf        boot.* -> boot-action framework config (onboot.d runner)
 #   remote.conf        remote.* -> key-auth telnet shell + dashboard gate
 #   authorized_keys    remote.authorizedKeys (ssh-ed25519 lines)
+#   dnsblock.txt       webview/hijack/blocklist.txt (network.blockAds) for the
+#                      on-device dnsmasq ad/telemetry/firmware-update block
 #   bootHook:          store/persist_boot/ (hook + onboot framework + actions)
 #   gated (backup):    also the gated BBC Sounds 581836 package + desc seed
 # so a fresh device gets everything from ./setup.sh -> appstore/deploy.sh and
@@ -49,6 +51,22 @@ BOOT_APP=$(python3 "$AP/../webview/tools/jsonc.py" \
 case "$BOOT_APP" in
     *[!A-Za-z0-9_-]*) BOOT_APP="" ;;
 esac
+# Device-side DNS blocklist (ads/telemetry + firmware update hosts): the same
+# list the PC dnslog.py uses (webview/hijack/blocklist.txt), shipped as
+# dnsblock.txt for the on-device dnsmasq setup in store/setup.sh.
+BLOCK_ADS=$(python3 "$AP/../webview/tools/jsonc.py" \
+    "$CFG" network blockAds 2>/dev/null || true)
+case "$BLOCK_ADS" in
+    False|false|0|no|NO|off|OFF) BLOCK_ADS=0 ;;
+    *) BLOCK_ADS=1 ;;
+esac
+DNSBLOCK_DIR=$(mktemp -d /tmp/dnsblock.XXXXXX)
+DNSBLOCK=$DNSBLOCK_DIR/dnsblock.txt
+if [ "$BLOCK_ADS" = 1 ] && [ -f "$AP/../webview/hijack/blocklist.txt" ]; then
+    cp "$AP/../webview/hijack/blocklist.txt" "$DNSBLOCK"
+else
+    printf '# network.blockAds is false (or blocklist missing)\n' > "$DNSBLOCK"
+fi
 
 # Keep the bundled registry helper current.
 "$AP/reghelper.sh" >/dev/null || exit 1
@@ -223,11 +241,11 @@ fi
 python3 - "$ZIP" "$AP/store" "$SEL" "$AP/selector" "$GATED" "$GDSC" \
     "$PERSIST_METHOD" "$INSTALL_APPSTORE" \
     "$BOOT_APP" "$PAYLOAD_BB" "$PAYLOAD_PATCH6" "$ONBOOT_CONF" \
-    "$REMOTE_CONF" "$REMOTE_KEYS" <<'PY'
+    "$REMOTE_CONF" "$REMOTE_KEYS" "$DNSBLOCK" <<'PY'
 import gzip, os, sys, zipfile
 (out, root, selout, selroot, gated, desc, method,
  install_appstore, bootapp, payload_bb, payload_p6, onboot_conf,
- remote_conf, remote_keys) = sys.argv[1:15]
+ remote_conf, remote_keys, dnsblock) = sys.argv[1:16]
 with zipfile.ZipFile(selout, "w", zipfile.ZIP_DEFLATED) as z:
     for dp, dn, fn in os.walk(selroot):
         dn.sort()
@@ -254,16 +272,16 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         else:
             print("!! %s payload missing: %s" % (name, path))
     z.write(selout, "tools/gizzy-store.zip")
-    for extra in (gated, desc, onboot_conf, remote_conf, remote_keys):
+    for extra in (gated, desc, onboot_conf, remote_conf, remote_keys, dnsblock):
         if extra and os.path.exists(extra):
             z.write(extra, os.path.basename(extra))
 print("== bundled %s (method %s; installAppstore=%s; "
-      "tools/gizzy-store.zip + onboot.conf + remote.conf%s)" % (
+      "tools/gizzy-store.zip + onboot.conf + remote.conf + dnsblock.txt%s)" % (
           out, method, install_appstore,
           " + gated persistence package" if gated else ""))
 PY
 rm -f "$SEL"
-rm -rf "$ONBOOT_DIR" "$REMOTE_DIR"
+rm -rf "$ONBOOT_DIR" "$REMOTE_DIR" "$DNSBLOCK_DIR"
 
 if [ "${BUNDLE_ONLY:-0}" = 1 ]; then
     echo "$ZIP"

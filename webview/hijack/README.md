@@ -12,9 +12,20 @@ Started by `../../setup.sh` from the workspace root, configured from
 
 - `network.hostname` - name to hijack
 - `network.port` - port the webview server listens on (default 80)
+- `network.blockAds` - block ad/telemetry domains (default `true`)
 
-`dnslog.py` answers only the hijacked name and forwards every other query
-upstream, so CDN traffic keeps working.
+`dnslog.py` answers the hijacked name and forwards every other query upstream,
+so CDN traffic keeps working.  With blocking on, domains in `blocklist.txt`
+(one suffix per line; subdomains match) get `0.0.0.0` / `::` instead of being
+forwarded.  The default list is the ad/telemetry and firmware-update hosts
+this NowTV actually references (`ads.roku.com`, `display.ravm.tv`,
+`instream.web.roku.com`, `logs.roku.com`, `sw-update.cs.roku.com`,
+`tvupdate.roku.com`); channel package CDNs (`channels.roku.com`,
+`plugins.roku.com`) stay unblocked so channels keep updating.  `--no-block`
+disables blocking, `--blocklist FILE` uses another list.  The same list is
+shipped in the store bundle (`dnsblock.txt`) and applied on-device by
+`appstore/store/setup.sh` via dnsmasq `address=` entries, so the device keeps
+the block even when the PC DNS server is not in use.
 
 Usage:
 

@@ -614,6 +614,73 @@ if [ "$n" -ge 10 ]; then
 fi
 step "store restarted"
 
+# --- device-side DNS block (dnsmasq) -----------------------------------------
+# Ads/telemetry and firmware-update domains (the same list the PC dnslog.py
+# uses: webview/hijack/blocklist.txt, shipped as $DATA/dnsblock.txt in the
+# store bundle) must also be blocked on the device itself, so blocking does
+# not depend on the PC DNS server.  dnsmasq runs in its own rokubind mount
+# scope (/etc/dnsmasq.d bind mounts are not visible to it), so replace the
+# init-started dnsmasq with one started here reading $RT/dnsmasq-block.conf
+# (original roku.conf + address=/domain/0.0.0.0 and :: lines).  Runs after
+# the runtime dir is rebuilt so the config file stays in /tmp/appstore.
+# network.blockAds=false ships a comment-only dnsblock.txt -> original config.
+DNSBLOCK=$DATA/dnsblock.txt
+DNSBLOCK_CONF=$RT/dnsmasq-block.conf
+if [ -x "$REAL/usr/sbin/dnsmasq" ] || [ -x /usr/sbin/dnsmasq ]; then
+    {
+        cat "$REAL/etc/dnsmasq.d/roku.conf" 2>/dev/null ||
+            printf 'port=53\nbogus-priv\ncache-size=300\nresolv-file=/tmp/dns/upstream\ninterface=lo\ninterface=sbx_bridge\nbind-dynamic\n'
+        dn=0
+        if [ -f "$DNSBLOCK" ]; then
+            while IFS= read -r line; do
+                line=$("$BB" printf '%s' "$line" | "$BB" sed 's/#.*//; s/[[:space:]]//g')
+                case "$line" in ''|*[!a-z0-9._-]*) continue ;; esac
+                printf 'address=/%s/0.0.0.0\naddress=/%s/::\n' "$line" "$line"
+                dn=$((dn + 1))
+            done < "$DNSBLOCK"
+        fi
+    } > "$DNSBLOCK_CONF" 2>/dev/null
+    # stop the running dnsmasq (init-started or our previous run)
+    dpid=""
+    for d in /proc/[0-9]*; do
+        dc=$( ( "$BB" tr '\0' ' ' < "$d/cmdline" ) 2>/dev/null )
+        case "$dc" in /usr/sbin/dnsmasq*) dpid=${d#/proc/}; break ;; esac
+    done
+    [ -n "$dpid" ] && "$BB" kill "$dpid" 2>/dev/null
+    dw=0
+    while [ -n "$dpid" ] && [ -d "/proc/$dpid" ] && [ "$dw" -lt 5 ]; do
+        "$BB" sleep 1
+        dw=$((dw + 1))
+    done
+    [ -n "$dpid" ] && [ -d "/proc/$dpid" ] && "$BB" kill -9 "$dpid" 2>/dev/null
+    if [ "$dn" -gt 0 ]; then
+        "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid /usr/sbin/dnsmasq \
+            -u dnsmasq -g dnsmasq -x /tmp/appstore/dnsmasq.pid \
+            --conf-file=/tmp/appstore/dnsmasq-block.conf \
+            --log-facility /tmp/dnsmasq-log.fifo >/dev/null 2>&1 < /dev/null &
+    else
+        "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid /usr/sbin/dnsmasq \
+            -u dnsmasq -g dnsmasq -x /dnsmasq.pid -7 /etc/dnsmasq.d \
+            --log-facility /tmp/dnsmasq-log.fifo >/dev/null 2>&1 < /dev/null &
+    fi
+    "$BB" sleep 1
+    ndpid=""
+    for d in /proc/[0-9]*; do
+        dc=$( ( "$BB" tr '\0' ' ' < "$d/cmdline" ) 2>/dev/null )
+        case "$dc" in /usr/sbin/dnsmasq*) ndpid=${d#/proc/}; break ;; esac
+    done
+    if [ -z "$ndpid" ]; then
+        # never leave the device without DNS: fall back to the original config
+        echo "!! dnsmasq did not start with blocklist - restarting original"
+        "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid /usr/sbin/dnsmasq \
+            -u dnsmasq -g dnsmasq -x /dnsmasq.pid -7 /etc/dnsmasq.d \
+            --log-facility /tmp/dnsmasq-log.fifo >/dev/null 2>&1 < /dev/null &
+        "$BB" sleep 1
+    else
+        step "device DNS block: $dn domains (dnsmasq pid $ndpid)"
+    fi
+fi
+
 # Print the URL with the device's real address (default-route interface first,
 # else any non-loopback address) and the token.  Called before the dev install
 # too: that step closes the chain app and tears down the caller's sandbox.

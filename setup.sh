@@ -9,7 +9,8 @@
 #                               iface or prompts when several have an IPv4)
 #   sudo ./setup.sh dns-stop
 #   sudo ./setup.sh dns-forward [iface]
-#                               plain DNS forwarder, no hijack (stock test)
+#                               plain DNS forwarder, no hijack (stock test);
+#                               ad blocking still follows network.blockAds
 #   sudo ./setup.sh stop
 #   sudo ./setup.sh restart [nowtv-ip]
 #   sudo ./setup.sh status
@@ -22,6 +23,8 @@
 #   network.hostname        name the device resolves to this PC
 #   network.port            public HTTP port site.py listens on (80)
 #   network.backendPort     internal webview server port (3002)
+#   network.blockAds        block ad/telemetry domains via the DNS server
+#                           (true; list in webview/hijack/blocklist.txt)
 #   pcIp                    PC LAN address ("" = autodetect via webview/tools/devnet.py)
 #   setup.installAppstore   also deploy the appstore repo (needs the device)
 #   persistence.method      persistent root: "bootHook" (default) or "gated"
@@ -43,7 +46,8 @@ usage: sudo $0 [-h] [-v] [start|stop|restart|status|dns [iface]|dns-stop|dns-for
                    it you are prompted when several NICs have an IPv4 address.
   dns-stop         stop only the DNS hijack
   dns-forward [iface]
-                   swap the hijack for a plain DNS forwarder (stock behavior)
+                   swap the hijack for a plain DNS forwarder (stock behavior;
+                   ad blocking still follows network.blockAds)
   -h, --help       show this help
   -v, --verbose    verbose output: config, commands and a live DNS log tail
   -n, --no-reboot  skip the reboot prompt (device already up; setup.reboot=false
@@ -112,6 +116,10 @@ PORT=$(cfg network port)
 PORT=${PORT:-80}
 BACKEND_PORT=$(cfg network backendPort)
 BACKEND_PORT=${BACKEND_PORT:-3002}
+case "$(cfg network blockAds)" in
+  ''|True|true|1|yes|on) BLOCK_ADS=1 ;;
+  *) BLOCK_ADS=0 ;;
+esac
 DEVICE_IP=""
 INSTALL_APPSTORE=$(cfg setup installAppstore)
 REBOOT=$(cfg setup reboot)
@@ -405,6 +413,11 @@ dns_matches() { # dns_matches <cmdline> <hijack|forward>: is it already what we 
     *"--listen $PC_IP "*) ;;
     *) return 1 ;;
   esac
+  if [ "$BLOCK_ADS" = 1 ]; then
+    case "$1" in *--blocklist*) ;; *) return 1 ;; esac
+  else
+    case "$1" in *--no-block*) ;; *) return 1 ;; esac
+  fi
   case "$2" in
     hijack) case "$1" in *--intercept*) return 0 ;; *) return 1 ;; esac ;;
     *) case "$1" in *--intercept*) return 1 ;; *) return 0 ;; esac ;;
@@ -425,6 +438,13 @@ start_dns() { # start the DNS hijack, or keep the one already running
     say "DNS hijack: $HOSTNAME_ -> $PC_IP for all clients (dnslog on $PC_IP:53)"
   else
     say "DNS forwarder: real answers for everything, lookups logged (dnslog on $PC_IP:53)"
+  fi
+  if [ "$BLOCK_ADS" = 1 ]; then
+    args+=(--blocklist "$WV/hijack/blocklist.txt")
+    say "Ad/telemetry blocklist: on ($WV/hijack/blocklist.txt)"
+  else
+    args+=(--no-block)
+    say "Ad/telemetry blocklist: off (network.blockAds=false)"
   fi
   if running "$RUN/dns.pid" dnslog.py; then
     pid=$(cat "$RUN/dns.pid")

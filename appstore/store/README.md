@@ -31,6 +31,8 @@ normal root-namespace paths:
       bootapp                 persisted device.bootApp value
       onboot.conf             boot-action config from config.jsonc boot.*
       remote.conf             remote management gate from config.jsonc remote.*
+      dnsblock.txt            ad/telemetry/firmware-update blocklist for on-device
+                              dnsmasq (from webview/hijack/blocklist.txt)
       authorized_keys         remote.authorizedKeys (ssh-ed25519 lines)
       remote/                 login.sh (telnetd key-auth login) + rkey verifier
       www/cgi-bin/dashboard   status dashboard (gated by remote.enabled+dashboard,

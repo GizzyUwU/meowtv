@@ -1,0 +1,33 @@
+# Ad, telemetry and firmware-update domains this NowTV (Roku OS 16.0.4)
+# resolves.  Found in the device's own files (full sweep of the rootfs dump):
+#   /etc/CurlPolicy.json        display.ravm.tv (adlist-obj /displayads)
+#   /nvram/ServiceConfig.json   instream.web.roku.com
+#   /bin/Application            i.ads.roku.com, identity.ads.roku.com,
+#                               instream.web.roku.com
+#   /lib/libUILib.so            p.ads.roku.com
+#   /etc/CurlPolicy.json        scribe.logs.roku.com, cooper.logs.roku.com
+#   /etc/init.d/S68rclogd       cooper.logs.roku.com (log upload)
+#   /bin/rclogd                 scribe.logs.roku.com
+#   /bin/Application            sw-update.cs.roku.com (firmware upd.img)
+#   /lib/libUILib.so            tvupdate.roku.com (update URL dictionary)
+#
+# One domain suffix per line; subdomains match too. Deliberately does NOT
+# block the Roku/NowTV APIs, search, images, voice, DRM, config hosts or the
+# channel package CDNs (api.roku.com, api2.sr.roku.com, configsvc.cs.roku.com,
+# config.clients.nowtv.com, images.sr.roku.com, tts.cti.roku.com,
+# hints.voice.roku.com, channels.roku.com, plugins.roku.com, ...).
+# channels.roku.com and plugins.roku.com are left unblocked so Roku-store
+# channel installs and updates keep working; sw-update.cs.roku.com is the
+# only firmware image host in the firmware (update check/approval uses
+# api.roku.com/swup/acks + /swup/approvals, which stays reachable), and
+# firmware-on-boot updates are also blocked on-device via ConfigService
+# (fw.swup.update.on.boot=false).
+# Left unblocked because their role is unclear or they serve functionality:
+# cloudservices.roku.com (screensaver campaign assets), rnid.roku.com /
+# lat-services.api.data.roku.com (RIDA-related).
+ads.roku.com
+display.ravm.tv
+instream.web.roku.com
+logs.roku.com
+sw-update.cs.roku.com
+tvupdate.roku.com

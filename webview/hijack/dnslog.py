@@ -44,6 +44,7 @@ _ssl_ctx = ssl.create_default_context()
 _doh_cache = {}
 _doh_cache_lock = threading.Lock()
 LOG = os.environ.get("DNS_LOG", "")
+BLOCKLIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blocklist.txt")
 
 # When set, override/intercept answers are only given to these client IPs.
 # Every other client is forwarded upstream untouched, so other devices using
@@ -60,6 +61,25 @@ def log(line):
 
 def matches(name, patterns):
     return any(p.search(name) for p in patterns)
+
+
+def load_blocklist(path):
+    """Read domain suffixes (one per line, # comments) for ad blocking."""
+    domains = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip().lower().rstrip(".")
+                if line:
+                    domains.append(line)
+    except OSError:
+        return []
+    return domains
+
+
+def is_blocked(name, blocked):
+    n = name.lower().rstrip(".")
+    return any(n == d or n.endswith("." + d) for d in blocked)
 
 
 def parse_question(data):
@@ -210,11 +230,14 @@ def forward(query, name, qtype):
     return None
 
 
-def resolve_local(name, client_ip, overrides, intercept):
+def resolve_local(name, client_ip, overrides, intercept, blocked=(), qtype=1):
     """Return (ip, tag) to answer locally, or (None, None) to forward upstream.
 
-    Only clients in CLIENTS (when CLIENTS is set) get hijacked answers.
+    Blocklisted domains get 0.0.0.0 / :: for every client.  Only clients in
+    CLIENTS (when CLIENTS is set) get override/intercept answers.
     """
+    if blocked and is_blocked(name, blocked):
+        return ("::" if qtype == 28 else "0.0.0.0"), "BLOCK"
     if CLIENTS and client_ip not in CLIENTS:
         return None, None
     ip = overrides.get(name.lower())
@@ -225,9 +248,9 @@ def resolve_local(name, client_ip, overrides, intercept):
     return None, None
 
 
-def handle(data, addr, sock, overrides, intercept):
+def handle(data, addr, sock, overrides, intercept, blocked=()):
     name, qtype, qname = parse_question(data)
-    ip, tag = resolve_local(name, addr[0], overrides, intercept)
+    ip, tag = resolve_local(name, addr[0], overrides, intercept, blocked, qtype)
     if ip:
         resp = make_override_answer(data, ip)
         log(f"QUERY  {addr[0]:>15}  {qname:<6} {name}  -> {tag} {ip}")
@@ -238,7 +261,7 @@ def handle(data, addr, sock, overrides, intercept):
         sock.sendto(resp, addr)
 
 
-def tcp_server(overrides, intercept):
+def tcp_server(overrides, intercept, blocked=()):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((LISTEN, 53))
@@ -246,10 +269,10 @@ def tcp_server(overrides, intercept):
     log(f"TCP DNS listening on {LISTEN}:53")
     while True:
         conn, addr = srv.accept()
-        threading.Thread(target=tcp_client, args=(conn, addr, overrides, intercept), daemon=True).start()
+        threading.Thread(target=tcp_client, args=(conn, addr, overrides, intercept, blocked), daemon=True).start()
 
 
-def tcp_client(conn, addr, overrides, intercept):
+def tcp_client(conn, addr, overrides, intercept, blocked=()):
     try:
         while True:
             hdr = conn.recv(2)
@@ -263,7 +286,7 @@ def tcp_client(conn, addr, overrides, intercept):
                     break
                 data += chunk
             name, qtype, qname = parse_question(data)
-            ip, tag = resolve_local(name, addr[0], overrides, intercept)
+            ip, tag = resolve_local(name, addr[0], overrides, intercept, blocked, qtype)
             resp = make_override_answer(data, ip) if ip else forward(data, name, qtype)
             log(f"QUERY/TCP {addr[0]:>12}  {qname:<6} {name}  -> {tag + ' ' + ip if ip else 'upstream' if resp else 'FAIL'}")
             if resp:
@@ -289,6 +312,11 @@ def main():
     ap.add_argument("--intercept", action="append", default=[],
                     help="regex: answer matching names with this machine so "
                          "traffic is MITM'd via sniproxy+mitmproxy (repeatable)")
+    ap.add_argument("--blocklist", default=BLOCKLIST,
+                    help="domain suffixes to block, one per line "
+                         "(default: blocklist.txt next to this script)")
+    ap.add_argument("--no-block", action="store_true",
+                    help="disable the ad/telemetry blocklist")
     args = ap.parse_args()
 
     LISTEN = args.listen
@@ -302,11 +330,16 @@ def main():
             k, v = o.split("=", 1)
             overrides[k.strip().lower()] = v.strip()
 
+    blocked = [] if args.no_block else load_blocklist(args.blocklist)
+    if not args.no_block and not blocked:
+        log(f"WARNING: blocklist empty or missing: {args.blocklist}")
+
     log(f"DNS logger starting on {LISTEN}:53 upstream={UPSTREAMS} "
         f"clients={sorted(CLIENTS) or 'ALL'} "
-        f"overrides={overrides} intercept={[x.pattern for x in intercept]}")
+        f"overrides={overrides} intercept={[x.pattern for x in intercept]} "
+        f"blocked={len(blocked)}")
 
-    threading.Thread(target=tcp_server, args=(overrides, intercept), daemon=True).start()
+    threading.Thread(target=tcp_server, args=(overrides, intercept, blocked), daemon=True).start()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -314,7 +347,7 @@ def main():
     while True:
         try:
             data, addr = sock.recvfrom(4096)
-            threading.Thread(target=handle, args=(data, addr, sock, overrides, intercept), daemon=True).start()
+            threading.Thread(target=handle, args=(data, addr, sock, overrides, intercept, blocked), daemon=True).start()
         except KeyboardInterrupt:
             break
         except Exception as e:

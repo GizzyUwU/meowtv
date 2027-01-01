@@ -55,6 +55,7 @@ The console toggles write it back via `POST /__config`; it is also cached in
 |-----|---------|---------|
 | `network.hostname` | `www.live.bbctvapps.co.uk` | name the DNS hijack points at the PC |
 | `network.port` | `80` | port the webview server listens on |
+| `network.blockAds` | `true` | PC DNS server blocks the ad/telemetry domains in `hijack/blocklist.txt` (answers 0.0.0.0/::) |
 | `setup.installAppstore` | `false` | workspace `setup.sh` also runs `appstore/deploy.sh` |
 | `device.ecpMode` | `""` | after root: set ECP mode (`limited`, `permissive`, `default`); empty leaves it. Takes effect after Application restarts |
 | `device.developerMode` | `""` | after root: `on` rekeys the developer id (`genkey` on :8080); `off` is not supported |

@@ -150,6 +150,16 @@ telnetd on every root cycle.  See `remote/README.md`.
 - `network.hostname` / `network.port` - the name the DNS hijack points at this
   PC and the public HTTP port `site.py` listens on (default 80, plain HTTP);
   `network.backendPort` is the internal webview server port (default 3002)
+- `network.blockAds` - block ad/telemetry and firmware-update domains the
+  NowTV resolves (`ads.roku.com`, `display.ravm.tv`,
+  `instream.web.roku.com`, `logs.roku.com`, `sw-update.cs.roku.com`,
+  `tvupdate.roku.com`; list in `webview/hijack/blocklist.txt`) on the PC DNS
+  server (`dnslog.py`, 0.0.0.0/::) and on the device itself: `deploy.sh` ships
+  the list as `dnsblock.txt` and `store/setup.sh` starts dnsmasq with
+  `address=/domain/0.0.0.0` + `::` lines for it (plus the on-device
+  `fw.swup.update.on.boot=false` ConfigService block). On by default;
+  Roku/NowTV APIs, search, images and channel installs/updates
+  (`channels.roku.com`, `plugins.roku.com`) are not blocked
 - `device.ip` - the NowTV/Roku IP (ECP on `:8060` and the appstore deploy);
   the IP given to `setup.sh` overrides it
 - `setup.installAppstore` - `setup.sh` also runs `appstore/deploy.sh`

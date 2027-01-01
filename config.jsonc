@@ -11,7 +11,15 @@
     // Needs root (or net.ipv4.ip_unprivileged_port_start=0).
     "port": 80,
     // Internal port of the webview dev server that site.py forwards to.
-    "backendPort": 3002
+    "backendPort": 3002,
+    // Block ad/telemetry and firmware-update domains this NowTV resolves
+    // through the PC DNS server (dnslog.py): answers 0.0.0.0/:: for the
+    // suffixes listed in webview/hijack/blocklist.txt (ads.roku.com,
+    // display.ravm.tv, instream.web.roku.com, logs.roku.com,
+    // sw-update.cs.roku.com, tvupdate.roku.com).  On by default;
+    // Roku/NowTV APIs, search, images and channel installs/updates
+    // (channels.roku.com, plugins.roku.com) keep resolving normally.
+    "blockAds": true
   },
 
   "setup": {
