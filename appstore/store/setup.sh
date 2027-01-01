@@ -480,6 +480,16 @@ install_persist_boot() {
     copy_persist_file "$src/hook.sh" "$dst/hook.sh" || return 0
     copy_persist_file "$src/rs" "$dst/rs" || return 0
     [ -f "$src/onboot.sh" ] && copy_persist_file "$src/onboot.sh" "$dst/onboot.sh"
+    # Boot-action framework config (generated from config.jsonc boot.* by
+    # appstore/deploy.sh) and the bundled actions (persist_boot/onboot.d/).
+    [ -f "$DATA/onboot.conf" ] && copy_persist_file "$DATA/onboot.conf" "$dst/onboot.conf"
+    if [ -d "$src/onboot.d" ]; then
+        "$BB" mkdir -p "$dst/onboot.d" 2>/dev/null
+        for f in "$src/onboot.d"/*.sh; do
+            [ -f "$f" ] || continue
+            copy_persist_file "$f" "$dst/onboot.d/${f##*/}"
+        done
+    fi
     {
         echo 'BootLoopCount=0$(sh /nvram/persist_boot/hook.sh >/dev/null 2>&1)'
         echo 'RescueUI_BootLoopThreshold=0'
@@ -585,7 +595,7 @@ done
 [ -f "$DATA/switchapp.sh" ] && "$BB" cp -f "$DATA/switchapp.sh" "$RT/switchapp.sh"
 "$BB" cp -r "$DATA/www" "$RT/www"
 "$BB" rm -f "$RT/www/cgi-bin/rootcmd" "$RT/www/cgi-bin/pocarm" 2>/dev/null
-"$BB" chmod 755 "$RT/bin/busybox" "$RT/store.sh" "$RT/www/cgi-bin/api" "$RT/slotwatch.sh" "$RT/switchapp.sh" 2>/dev/null
+"$BB" chmod 755 "$RT/bin/busybox" "$RT/store.sh" "$RT/www/cgi-bin/api" "$RT/www/cgi-bin/dashboard" "$RT/slotwatch.sh" "$RT/switchapp.sh" 2>/dev/null
 
 # Start inside the real root namespace (chroot to /proc/1/root).
 step "store restart"
@@ -775,6 +785,46 @@ if [ -f "$RT/appwatch.sh" ]; then
     "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
         /tmp/appstore/bin/busybox sh /tmp/appstore/appwatch.sh \
         >/dev/null 2>&1 < /dev/null &
+fi
+
+# --- remote management: key-auth telnet shell (RootMyRoku-style) ------------
+# config.jsonc remote.* -> remote.conf (in the bundle).  Same shell setup as
+# RootMyRoku's payload: busybox `telnetd -l LOGIN -p PORT`; our LOGIN
+# (store/remote/login.sh) checks an Ed25519 challenge with rkey against
+# /nvram/appstore/remote/authorized_keys, then execs /sbin/loginsh.
+REMOTE_ENABLED=0; REMOTE_PORT=2326; REMOTE_DASHBOARD=0
+[ -f "$DATA/remote.conf" ] && . "$DATA/remote.conf"
+"$BB" chmod 600 "$DATA/remote.conf" "$RT/remote.conf" 2>/dev/null
+case "$REMOTE_PORT" in ''|*[!0-9]*) REMOTE_PORT=2326 ;; esac
+# Stop any running telnetd for our login program (pidfile or /proc scan: the
+# process comm is "busybox", so pidof telnetd does not find it).
+kill_pidfile "$RUN/remote.pid" telnetd
+for d in /proc/[0-9]*; do
+    rcmd=$( ( "$BB" tr '\0' ' ' < "$d/cmdline" ) 2>/dev/null )
+    case "$rcmd" in *telnetd*"/tmp/appstore/remote/login.sh"*) "$BB" kill "${d#/proc/}" 2>/dev/null ;; esac
+done
+if [ "$REMOTE_ENABLED" = 1 ] && [ -f "$DATA/remote/rkey" ] && [ -f "$DATA/remote/login.sh" ]; then
+    "$BB" mkdir -p "$RT/remote" "$DATA/remote" 2>/dev/null
+    "$BB" cp -f "$DATA/remote/rkey" "$RT/remote/rkey" 2>/dev/null
+    "$BB" cp -f "$DATA/remote/login.sh" "$RT/remote/login.sh" 2>/dev/null
+    "$BB" chmod 755 "$RT/remote/rkey" "$RT/remote/login.sh" 2>/dev/null
+    [ -f "$DATA/authorized_keys" ] && "$BB" cp -f "$DATA/authorized_keys" "$DATA/remote/authorized_keys" 2>/dev/null
+    "$BB" chmod 600 "$DATA/remote/authorized_keys" 2>/dev/null
+    if [ -s "$DATA/remote/authorized_keys" ] && [ -x "$RT/bin/busybox" ]; then
+        "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid /tmp/appstore/bin/busybox sh -c \
+            'echo $$ > /dev/cgroup/memory/cgroup.procs 2>/dev/null; echo $$ > /dev/cgroup/cpu/cgroup.procs 2>/dev/null; exec /tmp/appstore/bin/busybox telnetd -l /tmp/appstore/remote/login.sh -p '"$REMOTE_PORT" \
+            >> "$RUN/remote.log" 2>&1 < /dev/null &
+        "$BB" sleep 1
+        rpid=""
+        for d in /proc/[0-9]*; do
+            rcmd=$( ( "$BB" tr '\0' ' ' < "$d/cmdline" ) 2>/dev/null )
+            case "$rcmd" in *telnetd*"/tmp/appstore/remote/login.sh"*) rpid=${d#/proc/}; break ;; esac
+        done
+        [ -n "$rpid" ] && echo "$rpid" > "$RUN/remote.pid" 2>/dev/null
+        step "remote telnet shell on :$REMOTE_PORT (pid ${rpid:-?})"
+    else
+        step "remote: enabled but no authorized_keys/busybox - shell not started"
+    fi
 fi
 
 # The store bundle ships the TV store channel as tools/gizzy-store.zip (built

@@ -49,10 +49,14 @@ is the default and ships `store/persist_boot/` (the RootKu boot hook — the
 `safe_mode_util.sh` `eval` hook from
 [RootKu](https://garbagebuild.github.io/rootku.html)
 ([source](https://github.com/ghostlabsus/rootku)) — uid 0 shell on `:8023` at
-boot) with bundle `persist_method=bootHook`; its `onboot.sh`
-re-runs the store setup/install on every boot when the bundled
-`setup.installAppstore` (`install_appstore`) is true, reapplying the bundled
-`device.bootApp` (`bootapp`). The bundle also ships the compressed static
+boot) with bundle `persist_method=bootHook`.  Its `onboot.sh` is a small
+boot-action framework: the enabled `persist_boot/onboot.d/*.sh` actions run in
+parallel with per-action timeouts, logs and status (config from
+`config.jsonc` `boot.*`, shipped as `onboot.conf`; status via
+`GET /cgi-bin/api/onboot`).  The bundled `appstore` action re-runs the store
+setup/install on every boot when the bundled `setup.installAppstore`
+(`install_appstore`) is true, reapplying the bundled `device.bootApp`
+(`bootapp`). The bundle also ships the compressed static
 busybox (`busybox.gz`) and `patch6` payload (`patch6.gz`) so the boot hook can
 patch the fresh Application process, start the store daemon and install the
 dev channel after `/tmp` is cleared. The gated BBC Sounds path is the backup and is only

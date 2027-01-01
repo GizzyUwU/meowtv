@@ -62,13 +62,18 @@ The custom app store then allows multiple dev apps to be installed through root.
   `BootLoopCount=0$(sh /nvram/persist_boot/hook.sh >/dev/null 2>&1)` therefore
   runs as uid 0 on every boot — this path is **not** `dev=1`-gated. `hook.sh`
   serves a root shell on `:8023` (`rs`) and keeps the armed cfg restored when
-  Application/`libUILib` rewrites it. Its `onboot.sh` also follows the
-  persisted config values: when `setup.installAppstore` is true it restores
-  the static busybox from `/nvram/appstore/busybox.gz`, waits for Application,
-  and re-runs `appstore/store/setup.sh` on every boot (extracting the bundled
-  `patch6.gz` to re-apply the hasPerm bypass, then starting the store daemon,
-  applying persisted `device.bootApp`, and reinstalling the Gizzy Store
-  channel after the boot prune). When
+  Application/`libUILib` rewrites it. `onboot.sh` is a boot-action framework:
+  the enabled scripts in `/nvram/persist_boot/onboot.d/*.sh` run in parallel,
+  each with its own timeout, log and status file, so one slow or failing
+  action never blocks the rest (config from `config.jsonc` `boot.*`, shipped
+  as `onboot.conf`; status/logs at `GET /cgi-bin/api/onboot?t=<token>`). Its
+  bundled `appstore` action follows the persisted config values: when
+  `setup.installAppstore` is true it restores the static busybox from
+  `/nvram/appstore/busybox.gz`, waits for Application, and re-runs
+  `appstore/store/setup.sh` on every boot (extracting the bundled `patch6.gz`
+  to re-apply the hasPerm bypass, then starting the store daemon, applying
+  persisted `device.bootApp`, and reinstalling the Gizzy Store channel after
+  the boot prune). When
   `setup.installAppstore` is false or `persistence.method` is `"gated"`, that
   boot auto-install is skipped. Installed by `appstore/store/setup.sh` from
   `appstore/store/persist_boot/`; see its README. In this mode the gated BBC
@@ -112,6 +117,32 @@ Install-from-URL box in Add package (device-side `http://` only; the device
 busybox has no TLS).  See `appstore/README.md` ("PC CLI") and
 `appstore/store/README.md` ("Backup, restore and URL install").
 
+## Remote management
+
+Gated by `config.jsonc` `remote.*` (disabled unless `remote.enabled`):
+
+- **Key-auth remote shell** — the RootMyRoku-style telnet shell setup
+  ([RootMyRoku](https://github.com/llamasoft/RootMyRoku) `remote/payload.sh`):
+  `busybox telnetd -l <login> -p <port>` (default port 2326; RootKu `rs` keeps
+  8023).  The login program is our key-auth `remote/login.sh` instead of
+  RootMyRoku's unauthenticated `/sbin/loginsh`: it sends an Ed25519 nonce,
+  verifies the signature with the static `rkey` helper against
+  `remote.authorizedKeys`, then execs the stock `/sbin/loginsh`.
+
+      python3 remote/rsh.py -c 'id'    # one-shot (uses ~/.ssh/roku_remote_ed25519)
+      python3 remote/rsh.py            # interactive
+      python3 remote/rsh.py --genkey ~/.ssh/roku_remote_ed25519
+
+- **Status dashboard** — `http://<device>:18080/cgi-bin/dashboard` on the store
+  daemon (needs `remote.dashboard`; password login from
+  `remote.dashboardUser` / `remote.dashboardPassword` sets a session cookie):
+  device info, store, update block, RootKu boot hook, remote shell state/log
+  and the `onboot.d` boot-action status.
+
+`appstore/deploy.sh` ships `remote.conf`, `authorized_keys`, `remote/rkey` and
+`remote/login.sh` in the store bundle; the device `setup.sh` starts/stops
+telnetd on every root cycle.  See `remote/README.md`.
+
 ## Config
 
 `config.jsonc` at the workspace root is the single config for all subfolders:
@@ -124,6 +155,15 @@ busybox has no TLS).  See `appstore/README.md` ("PC CLI") and
 - `setup.installAppstore` - `setup.sh` also runs `appstore/deploy.sh`
 - `persistence.method` - `"bootHook"` (default) or `"gated"` backup; see
   Persistence above
+- `boot.enabled` / `boot.defaultTimeout` / `boot.actions` - RootKu boot hook
+  actions (`onboot.d/*.sh`): global switch, default per-action timeout, and
+  per-action `enabled` / `timeout` overrides (e.g. `boot.actions.appstore`);
+  see `appstore/store/persist_boot/README.md`
+- `remote.enabled` / `remote.port` / `remote.dashboard` /
+  `remote.dashboardUser` / `remote.dashboardPassword` / `remote.authorizedKeys`
+  - remote management gate: key-auth telnet shell (RootMyRoku-style busybox
+  telnetd + key login, default port 2326) and the password-gated store
+  dashboard page; see `remote/README.md`
 - `listeners.externalTerm.enabled` / `.port` - opt-in root terminal (`netshd`; default port 2324, the workspace config uses 2325)
 - `device.ecpMode` / `device.developerMode` - optional, applied from the root
   shell without the remote: ECP mode (`limited`/`permissive`/`default`) and

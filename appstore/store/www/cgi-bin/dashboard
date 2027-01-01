@@ -1,0 +1,217 @@
+#!/tmp/appstore/bin/busybox sh
+# Remote status dashboard (busybox httpd CGI, served on the store daemon).
+#
+# Gated by config.jsonc remote.enabled + remote.dashboard (persisted to
+# /nvram/appstore/remote.conf by appstore/deploy.sh): disabled -> 404.
+# Password-gated by remote.dashboardUser/dashboardPassword: deploy.sh stores a
+# sha256 of user:password plus a random session token in remote.conf; the page
+# requires a login POST and sets an HttpOnly session cookie (busybox httpd
+# does not forward Authorization headers to CGI).
+# Read-only status page: device info, store, boot actions (onboot framework),
+# key-auth telnet shell (RootMyRoku-style busybox telnetd) and the RootKu boot
+# hook.
+NVRAM=${STORE_NVRAM:-/nvram}
+AC=${STORE_ROOT:-$NVRAM/appstore}
+BB=${STORE_BB:-/tmp/appstore/bin/busybox}
+[ -x "$BB" ] || BB=/bin/busybox
+RT=${STORE_RUNTIME:-/tmp/appstore}
+ECP=${ECP:-http://127.0.0.1:8060}
+RUN=$AC/run
+
+REMOTE_ENABLED=0
+REMOTE_PORT=2326
+REMOTE_DASHBOARD=0
+REMOTE_DASHBOARD_USER=admin
+REMOTE_DASHBOARD_HASH=
+REMOTE_DASHBOARD_TOKEN=
+[ -f "$AC/remote.conf" ] && . "$AC/remote.conf"
+
+if [ "$REMOTE_ENABLED" != 1 ] || [ "$REMOTE_DASHBOARD" != 1 ]; then
+    printf 'Status: 404 Not Found\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\n'
+    echo "dashboard disabled (set remote.enabled and remote.dashboard in config.jsonc)"
+    exit 0
+fi
+if [ -z "$REMOTE_DASHBOARD_HASH" ] || [ -z "$REMOTE_DASHBOARD_TOKEN" ]; then
+    printf 'Status: 404 Not Found\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\n'
+    echo "dashboard locked (set remote.dashboardPassword in config.jsonc and redeploy)"
+    exit 0
+fi
+
+esc() {
+    if [ $# -gt 0 ]; then
+        printf '%s' "$1" | "$BB" sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+    else
+        "$BB" sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+    fi
+}
+tag() { # tag <xml> <name>
+    printf '%s' "$1" | "$BB" sed -n "s:.*<$2>\\([^<]*\\)</$2>.*:\\1:p" | "$BB" head -n 1
+}
+kv() { # kv <file> <key>
+    [ -f "$1" ] && "$BB" sed -n "s/^$2=//p" "$1" 2>/dev/null | "$BB" head -n 1
+}
+tailf() { # tailf <file> <lines>
+    [ -f "$1" ] && "$BB" tail -n "$2" "$1" 2>/dev/null
+}
+
+login_page() { # login_page [error]
+    printf 'Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+    cat <<EOF
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NowTV remote status - sign in</title>
+<style>
+body{font:14px/1.45 system-ui,sans-serif;background:#0b0f14;color:#dbe6f0;margin:0;padding:18px}
+h1{font-size:18px;margin:0 0 14px}
+form{max-width:320px;margin-top:18px}
+label{display:block;color:#8fa3b8;margin:10px 0 3px}
+input{width:100%;box-sizing:border-box;background:#111821;color:#dbe6f0;border:1px solid #1d2833;border-radius:6px;padding:7px 8px;font:inherit}
+button{margin-top:14px;background:#1d4e7a;color:#dbe6f0;border:0;border-radius:6px;padding:8px 14px;font:inherit;cursor:pointer}
+.err{color:#ff7a7a;margin-top:10px}
+</style></head><body>
+<h1>NowTV remote status</h1>
+<form method="post" action="/cgi-bin/dashboard">
+<label for="u">User</label>
+<input id="u" name="u" autocomplete="username" value="$(esc "$REMOTE_DASHBOARD_USER")">
+<label for="p">Password</label>
+<input id="p" name="p" type="password" autocomplete="current-password" autofocus>
+<button type="submit">Sign in</button>
+</form>
+EOF
+    [ -n "$1" ] && printf '<div class="err">%s</div>\n' "$(esc "$1")"
+    printf '</body></html>\n'
+}
+
+urldecode() {
+    printf '%b' "$(printf '%s' "$1" | "$BB" sed -e 's/\\/\\\\/g' -e 's/+/ /g' -e 's/%/\\x/g')"
+}
+form_field() { # form_field <body> <name>
+    printf '%s' "$1" | "$BB" tr '&' '\n' | "$BB" sed -n "s/^$2=//p" | "$BB" head -n 1
+}
+
+# Logout: clear the session cookie and bounce to the login page.
+case "?${QUERY_STRING:-}" in
+    *'?logout=1'*)
+        printf 'Status: 303 See Other\r\nLocation: /cgi-bin/dashboard\r\nSet-Cookie: rokudash=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\nCache-Control: no-store\r\n\r\n'
+        exit 0
+        ;;
+esac
+
+CK=$(printf '%s' "${HTTP_COOKIE:-}" | "$BB" tr -d ' ')
+AUTHED=0
+case ";$CK;" in
+    *";rokudash=$REMOTE_DASHBOARD_TOKEN;"*) AUTHED=1 ;;
+esac
+
+if [ "$AUTHED" != 1 ]; then
+    if [ "${REQUEST_METHOD:-GET}" = POST ]; then
+        L=${CONTENT_LENGTH:-0}
+        case "$L" in ''|*[!0-9]*) L=0 ;; esac
+        [ "$L" -gt 4096 ] && L=4096
+        BODY=$("$BB" dd bs=1 count="$L" 2>/dev/null)
+        U=$(urldecode "$(form_field "$BODY" u)")
+        P=$(urldecode "$(form_field "$BODY" p)")
+        GOT=$(printf '%s' "roku-dashboard-v1:$U:$P" | "$BB" sha256sum | "$BB" cut -d' ' -f1)
+        if [ "$GOT" = "$REMOTE_DASHBOARD_HASH" ]; then
+            printf 'Status: 303 See Other\r\nLocation: /cgi-bin/dashboard\r\nSet-Cookie: rokudash=%s; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict\r\nCache-Control: no-store\r\n\r\n' "$REMOTE_DASHBOARD_TOKEN"
+            exit 0
+        fi
+        "$BB" sleep 1
+        login_page "Wrong user or password."
+        exit 0
+    fi
+    login_page
+    exit 0
+fi
+
+INFO=$("$BB" wget -q -O - "$ECP/query/device-info" 2>/dev/null)
+ACT=$("$BB" wget -q -O - "$ECP/query/active-app" 2>/dev/null)
+MODEL=$(tag "$INFO" model-number)
+SERIAL=$(tag "$INFO" serial-number)
+SWVER=$(tag "$INFO" software-version)
+ACTIVE=$(printf '%s' "$ACT" | "$BB" sed -n 's:.*<app[^>]*>\([^<]*\)</app>.*:\1:p' | "$BB" head -n 1)
+UP=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+[ -n "$UP" ] && UP="${UP%%.*}s"
+FREE=$("$BB" df -k "$NVRAM" 2>/dev/null | "$BB" awk 'NR==2 {print int($4/1024) " MB"}')
+PKGS=$(ls "$AC"/library/*.zip "$AC"/library/*.pkg 2>/dev/null | "$BB" wc -l)
+STORE_PORT=$(kv "$AC/store.conf" PORT)
+[ -n "$STORE_PORT" ] || STORE_PORT=18080
+
+# boot-action framework (onboot.d)
+OB_STATE=$(kv "$RUN/onboot.state" state)
+[ -n "$OB_STATE" ] || OB_STATE="-"
+OB_ROWS=""
+for f in "$RUN"/onboot/*.status; do
+    [ -f "$f" ] || continue
+    n=$(kv "$f" name); s=$(kv "$f" state); x=$(kv "$f" exit); t=$(kv "$f" timeout)
+    a=$(kv "$f" started); b=$(kv "$f" ended); d=0
+    [ -n "$a" ] && [ -n "$b" ] && d=$((b - a))
+    OB_ROWS="$OB_ROWS<tr><td>$n</td><td class=\"st-$s\">$s</td><td>${x:--}</td><td>${d}s</td><td>${t}s</td></tr>"
+done
+[ -n "$OB_ROWS" ] || OB_ROWS='<tr><td colspan="5">no boot actions recorded yet</td></tr>'
+OB_LOG=$(tailf "$RUN/onboot.log" 6 | esc)
+
+# remote shell (RootMyRoku-style busybox telnetd + key-auth login)
+R_PID=$(cat "$RUN/remote.pid" 2>/dev/null)
+R_UP=stopped
+if [ -n "$R_PID" ] && [ -d "/proc/$R_PID" ]; then R_UP=running; fi
+KEYS_N=$(grep -c '^ssh-ed25519 ' "$AC/remote/authorized_keys" 2>/dev/null)
+[ -n "$KEYS_N" ] || KEYS_N=0
+R_LOG=$(tailf "$RUN/remote.log" 6 | esc)
+
+# RootKu boot hook
+HOOK=disarmed
+if [ -f "$NVRAM/bootloop_recovery.cfg" ] && grep -q 'persist_boot/hook.sh' "$NVRAM/bootloop_recovery.cfg" 2>/dev/null; then
+    HOOK=armed
+fi
+RS_PID=$(cat /tmp/persist_boot.rs.pid 2>/dev/null)
+RS_UP=stopped
+if [ -n "$RS_PID" ] && [ -d "/proc/$RS_PID" ]; then RS_UP=running; fi
+
+# software update block (ConfigService override)
+UPD="-"
+if [ -x /bin/ConfigService ]; then
+    if /bin/ConfigService -lo 2>/dev/null | grep -q '"fw.swup.update.on.boot" *: *"false"'; then
+        UPD=blocked
+    else
+        UPD=not-blocked
+    fi
+fi
+
+printf 'Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+cat <<EOF
+<!doctype html>
+<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NowTV remote status</title>
+<style>
+body{font:14px/1.45 system-ui,sans-serif;background:#0b0f14;color:#dbe6f0;margin:0;padding:18px}
+h1{font-size:18px;margin:0 0 14px}h2{font-size:14px;margin:18px 0 6px;color:#8fb7d9}
+table{border-collapse:collapse;width:100%;max-width:760px}
+td,th{border-bottom:1px solid #1d2833;padding:4px 8px;text-align:left;vertical-align:top}
+th{color:#8fa3b8;font-weight:500}
+pre{background:#111821;border:1px solid #1d2833;border-radius:6px;padding:8px;max-width:760px;overflow:auto;margin:4px 0 0;font-size:12px;color:#9fb4c8}
+.st-ok{color:#5fd38d}.st-failed,.st-timeout{color:#ff7a7a}.st-disabled,.st-running{color:#e5c07b}
+.muted{color:#6f8296}
+</style></head><body>
+<h1>NowTV remote status <span class="muted">&#183; refresh 10s &#183; <a href="/cgi-bin/dashboard?logout=1" style="color:#8fb7d9">log out</a></span></h1>
+<table>
+<tr><th>Model</th><td>$(esc "$MODEL")</td></tr>
+<tr><th>Serial</th><td>$(esc "$SERIAL")</td></tr>
+<tr><th>Software</th><td>$(esc "$SWVER")</td></tr>
+<tr><th>Uptime</th><td>$(esc "$UP")</td></tr>
+<tr><th>Active app</th><td>$(esc "$ACTIVE")</td></tr>
+<tr><th>Store</th><td>port $STORE_PORT &#183; $PKGS packages &#183; $FREE free</td></tr>
+<tr><th>Update block</th><td>$UPD</td></tr>
+<tr><th>Boot hook</th><td>$HOOK (root shell $RS_UP)</td></tr>
+<tr><th>Remote shell</th><td>$R_UP on :$REMOTE_PORT (RootMyRoku-style busybox telnetd, key-auth, $KEYS_N keys)</td></tr>
+</table>
+<h2>Boot actions</h2>
+<table><tr><th>action</th><th>state</th><th>exit</th><th>time</th><th>timeout</th></tr>
+$OB_ROWS
+</table>
+<pre>$OB_LOG</pre>
+<h2>Remote shell log</h2>
+<pre>$R_LOG</pre>
+</body></html>
+EOF

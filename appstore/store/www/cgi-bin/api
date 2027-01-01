@@ -712,6 +712,43 @@ uilog)
     [ -f "$L" ] && txt=$("$BB" tail -n 200 "$L" 2>/dev/null | "$BB" tr '\n' '|')
     ok "\"log\":$(json_str "$txt")"
     ;;
+onboot)
+    # Boot-action framework status (token required): overall runner state plus
+    # every action's status from /nvram/appstore/run/onboot/*.status.
+    # ?name=<action> returns that action's log tail instead of the runner log.
+    ob_name=$(qs_get name 2>/dev/null || true)
+    case "$ob_name" in *[!A-Za-z0-9_-]*) ob_name="" ;; esac
+    ob_kv() { "$BB" sed -n "s/^$2=//p" "$1" 2>/dev/null | "$BB" head -n 1; }
+    ob_acts=""
+    for ob_f in "$AC"/run/onboot/*.status; do
+        [ -f "$ob_f" ] || continue
+        ob_n=$(ob_kv "$ob_f" name)
+        ob_s=$(ob_kv "$ob_f" state)
+        ob_x=$(ob_kv "$ob_f" exit)
+        ob_t=$(ob_kv "$ob_f" timeout)
+        ob_a=$(ob_kv "$ob_f" started)
+        ob_b=$(ob_kv "$ob_f" ended)
+        ob_d=0
+        [ -n "$ob_a" ] && [ -n "$ob_b" ] && ob_d=$((ob_b - ob_a))
+        case "$ob_x" in ''|*[!0-9]*) ob_x=0 ;; esac
+        case "$ob_t" in ''|*[!0-9]*) ob_t=0 ;; esac
+        case "$ob_a" in ''|*[!0-9]*) ob_a=0 ;; esac
+        case "$ob_b" in ''|*[!0-9]*) ob_b=0 ;; esac
+        [ -n "$ob_acts" ] && ob_acts="$ob_acts,"
+        ob_acts="$ob_acts{\"name\":$(json_str "$ob_n"),\"state\":$(json_str "$ob_s"),\"exit\":$ob_x,\"timeout\":$ob_t,\"started\":$ob_a,\"ended\":$ob_b,\"duration\":$ob_d}"
+    done
+    ob_rst=$(ob_kv "$AC/run/onboot.state" state)
+    ob_r0=$(ob_kv "$AC/run/onboot.state" started)
+    ob_r1=$(ob_kv "$AC/run/onboot.state" ended)
+    ob_ru=$(ob_kv "$AC/run/onboot.state" uptime)
+    case "$ob_r0" in ''|*[!0-9]*) ob_r0=0 ;; esac
+    case "$ob_r1" in ''|*[!0-9]*) ob_r1=0 ;; esac
+    case "$ob_ru" in ''|*[!0-9]*) ob_ru=0 ;; esac
+    if [ -n "$ob_name" ]; then ob_logf=$AC/run/onboot/$ob_name.log; else ob_logf=$AC/run/onboot.log; fi
+    ob_txt=""
+    [ -f "$ob_logf" ] && ob_txt=$("$BB" tail -n 80 "$ob_logf" 2>/dev/null | "$BB" tr '\n' '|')
+    ok "\"run\":{\"state\":$(json_str "$ob_rst"),\"started\":$ob_r0,\"ended\":$ob_r1,\"uptime\":$ob_ru},\"actions\":[$ob_acts],\"log\":$(json_str "$ob_txt")"
+    ;;
 status)
     npk=0
     for f in "$LIB"/*.zip "$LIB"/*.pkg; do [ -f "$f" ] && npk=$((npk + 1)); done
@@ -829,6 +866,8 @@ selfupdate)
         done
         "$BB" chmod 755 "$RT/store.sh" "$RT/bin/busybox" "$AC/store.sh" "$AC/bin/busybox" 2>/dev/null
         "$BB" chmod 755 "$AC/www/cgi-bin/api" "$RT/www/cgi-bin/api" 2>/dev/null
+        "$BB" chmod 755 "$AC/www/cgi-bin/dashboard" "$RT/www/cgi-bin/dashboard" 2>/dev/null
+        "$BB" chmod 600 "$AC/remote.conf" "$RT/remote.conf" 2>/dev/null
         # The bundle ships the TV store channel (tools/gizzy-store.zip): sync
         # it into the library and drop the bundle copy.
         if [ -f "$AC/tools/gizzy-store.zip" ]; then

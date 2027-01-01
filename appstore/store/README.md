@@ -29,12 +29,19 @@ normal root-namespace paths:
       persist_method          bootHook (default) or gated (from config)
       install_appstore        1/0 from config setup.installAppstore
       bootapp                 persisted device.bootApp value
+      onboot.conf             boot-action config from config.jsonc boot.*
+      remote.conf             remote management gate from config.jsonc remote.*
+      authorized_keys         remote.authorizedKeys (ssh-ed25519 lines)
+      remote/                 login.sh (telnetd key-auth login) + rkey verifier
+      www/cgi-bin/dashboard   status dashboard (gated by remote.enabled+dashboard,
+                              password login via remote.dashboardUser/dashboardPassword)
       busybox.gz              compressed static busybox for the boot hook
       patch6.gz               compressed patch6 hasPerm bypass for boot installs
-      persist_boot/           RootKu hook + onboot auto-install action
+      persist_boot/           RootKu hook + onboot.d boot-action framework
       kmsglog.sh              bounded kernel-log capture (512 KB cap, 5 min)
       run/                    logs: kmsg.log (+.1), hb.log, hang.log, steps.log,
-                              install.log, appwatch.log, boot.log (capped),
+                              install.log, appwatch.log, onboot.log (+.prev),
+                              onboot/<action>.log + .status, remote.log,
                               *.prev.log
 
     /tmp/appstore/            runtime in real root's tmpfs (exec, recreated
@@ -87,6 +94,12 @@ and are never copied to /tmp.
     GET  /cgi-bin/api/switch_status?t=...           (switchapp.sh progress)
     GET  /cgi-bin/api/launch_channel?id=<appid>&t=...  (ECP launch any channel id)
     GET  /cgi-bin/api/uilog?t=...                   (TV channel debug log)
+    GET  /cgi-bin/dashboard                         (remote status page; 404 unless
+                                                    remote.enabled + remote.dashboard;
+                                                    password login -> session cookie)
+    GET  /cgi-bin/api/onboot?t=...                  (boot-action framework status:
+                                                    run state + per-action state;
+                                                    &name=<action> -> its log tail)
     GET  /cgi-bin/api/prune?t=...                   (drops appwatch tarballs, old logs; trims logs > 64 KB)
     GET  /cgi-bin/api/slots?t=...                   (configured donor slots)
     POST /cgi-bin/api/slot_install?name=<pkg>&slot=<id>&t=...  (&launch=0)
@@ -106,7 +119,7 @@ registry helper need are allowed from loopback without a token (`apps`,
 `launch`, `launch_lib`, `launch_channel`, `helper_job`, `helper_snapshot`,
 `helper_report`). Everything else (`upload`, `selfupdate`, `install`,
 `install_lib`, `helper_install`, `helper_job_set`, `slot_*`, `status`,
-`uilog`, `backup_list`, `file`, `restore`, `fetch`, ...) requires the
+`uilog`, `onboot`, `backup_list`, `file`, `restore`, `fetch`, ...) requires the
 persistent token even from loopback; the root scripts (`switchapp.sh`,
 `install_store.sh`) read it from `/nvram/appstore/token`.
 The PIN is accepted only from non-loopback clients (the LAN web UI), so a
@@ -309,19 +322,31 @@ carries `persist_method` from `config.jsonc` `persistence.method`,
 `install_appstore` from `setup.installAppstore`, `bootapp` from
 `device.bootApp`, the compressed static busybox (`busybox.gz`) and the
 compressed `patch6` payload (`patch6.gz`).  With the default `"bootHook"`,
-`setup.sh` installs `store/persist_boot/` (hook, `rs`, `onboot.sh`) into
-`/nvram/persist_boot` and arms the RootKu `/nvram/bootloop_recovery.cfg` hook
+`setup.sh` installs `store/persist_boot/` (hook, `rs`, `onboot.sh`,
+`onboot.d/*.sh`, `onboot.conf`) into `/nvram/persist_boot` and arms the RootKu
+`/nvram/bootloop_recovery.cfg` hook
 (the `safe_mode_util.sh` `eval` hook from
 [RootKu](https://garbagebuild.github.io/rootku.html),
 [source](https://github.com/ghostlabsus/rootku); main-namespace uid 0 on
 `:8023` at boot), and clears any leftover
 `persist:/poc_local`; it does not stage the gated package.  On every boot
-`onboot.sh` follows the persisted config: when `install_appstore=1` and the
-method is `bootHook`, it waits for Application, restores `/tmp/own/busybox`
-from `busybox.gz`, and re-runs `setup.sh` to start the store daemon, re-apply
-`bootapp`, patch the new Application process with `patch6`, and reinstall the
-Gizzy Store channel (log: `/nvram/appstore/run/boot.log`).  An active
-exploit-chain `setup.sh` holds `/tmp/appstore.setup.lock`, so the hook does
+`onboot.sh` is the boot-action framework: it runs the enabled
+`onboot.d/*.sh` actions in parallel, each with its own timeout, log and
+status file (config from `onboot.conf`, generated from `config.jsonc`
+`boot.*`), so one slow or failing action never blocks the others.  The
+bundled `onboot.d/appstore.sh` action follows the persisted config: when
+`install_appstore=1` and the method is `bootHook`, it waits for Application,
+restores `/tmp/own/busybox` from `busybox.gz`, and re-runs `setup.sh` to start
+the store daemon, re-apply `bootapp`, patch the new Application process with
+`patch6`, and reinstall the Gizzy Store channel (log:
+`/nvram/appstore/run/onboot/appstore.log`; framework status:
+`/nvram/appstore/run/onboot.log` and `GET /cgi-bin/api/onboot`).  When
+`config.jsonc` `remote.enabled` is true, `setup.sh` also copies
+`remote/{login.sh,rkey}` to `/tmp/appstore/remote/`, the keys to
+`/nvram/appstore/remote/authorized_keys`, and starts the RootMyRoku-style
+key-auth telnet shell (`busybox telnetd -l /tmp/appstore/remote/login.sh -p
+<remote.port>`); see `../../remote/README.md`.  An active
+exploit-chain `setup.sh` holds `/tmp/appstore.setup.lock`, so the action does
 not launch a second one.  With `"gated"` (backup) the deploy also stages the
 gated BBC Sounds persistence package
 (`/nvram/plugins/581836.zip` + `/nvram/desc_cache.json.gz`)
@@ -341,9 +366,9 @@ blocking and no fw.* flags are needed.
 `setup.sh` does not write flags to `ServiceConfig.json` (that file is the
 cloud config cache, not the override store); it only removes a leftover
 `fw.channels.force-keep-list` override from older builds.  In `"bootHook"` mode
-the daemon/channel are restored on every boot by `onboot.sh` when
-`install_appstore=1`; in `"gated"` mode opening BBC Sounds runs the PC-free
-chain to do the same.
+the daemon/channel are restored on every boot by the `appstore` boot action
+(`onboot.d/appstore.sh`) when `install_appstore=1`; in `"gated"` mode opening
+BBC Sounds runs the PC-free chain to do the same.
 
 ## App data snapshots (registry helper)
 

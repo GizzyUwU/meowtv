@@ -1,0 +1,13 @@
+[package]
+name = "rkey"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

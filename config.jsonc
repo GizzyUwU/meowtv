@@ -39,6 +39,45 @@
     "method": "bootHook"
   },
 
+  "boot": {
+    // Boot actions run by the RootKu boot hook (persistence.method="bootHook").
+    // Action scripts live in /nvram/persist_boot/onboot.d/*.sh on the device
+    // (the store bundle ships onboot.d/appstore.sh).  Every enabled action
+    // runs in parallel with its own timeout, log and status file, so one slow
+    // or failing action never blocks the others.  Status/logs are readable at
+    // GET /cgi-bin/api/onboot?t=<token> on the store API.
+    "enabled": true,
+    // Default per-action timeout in seconds (1-3600).
+    "defaultTimeout": 60,
+    // Per-action overrides, keyed by the script name without .sh:
+    //   "name": { "enabled": true, "timeout": 30 }
+    "actions": {
+      // On-device store setup: restores busybox, waits for Application/ECP,
+      // patches Application and starts the store daemon + TV channel.
+      "appstore": { "enabled": true, "timeout": 240 }
+    }
+  },
+
+  "remote": {
+    // Remote management, gated by config:
+    //  - key-auth remote shell: RootMyRoku-style `busybox telnetd -l LOGIN
+    //    -p PORT` on the device, where LOGIN verifies an Ed25519 challenge
+    //    against authorizedKeys and then execs /sbin/loginsh.  Client:
+    //    `python3 remote/rsh.py -c 'id'` (uses ~/.ssh/roku_remote_ed25519).
+    //  - status dashboard page on the store daemon:
+    //    http://<device>:18080/cgi-bin/dashboard (needs dashboard=true too,
+    //    plus dashboardUser/dashboardPassword for the login gate).
+    "enabled": true,
+    "port": 2326,
+    "dashboard": true,
+    "dashboardUser": "admin",
+    "dashboardPassword": "hrOXksgzcq201aqjGB6o",
+    // OpenSSH ssh-ed25519 authorized_keys lines (one per array entry).
+    "authorizedKeys": [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFzYnNM7yinVPH31lMzEhm0ek74xugu6O0RLSvhOU6pq roku-poc remote"
+    ]
+  },
+
   "device": {
     // Device IP; "" = find it via SSDP. Used to auto-derive the PC IP
     // (pcIp below) and by root_patch.py / ECP calls.
