@@ -301,6 +301,22 @@ def session(conn, s5, shell, expl, script, extras):
     try:
         upload(rconn, BUSYBOX, "/tmp/own/busybox", 60.0)
         upload(rconn, PATCH6, "/tmp/own/patch6", 15.0)
+        # Live-patch the gated BBC Sounds package against the device's current
+        # stock / catalog record before the bundle is uploaded (live_patch.py).
+        # Only for persistence.method="gated" (restore uploads the gated zip);
+        # the default bootHook deploy does not touch the gated wrapper. Any
+        # failure keeps the existing bundle so the chain still runs.
+        bundle = next((local for local, remote in extras
+                       if remote == "/tmp/own/store.zip"), None)
+        gated = next((local for local, remote in extras
+                      if remote == "/tmp/own/581836-gated.zip"), None)
+        if bundle and gated:
+            try:
+                import live_patch
+                live_patch.run(rconn, rconn.getpeername()[0], bundle,
+                               lambda m: out(("[*] %s\n" % m).encode()))
+            except Exception as e:
+                out(("[!] live patch skipped: %r\n" % e).encode())
         for local, remote in extras:
             upload(rconn, local, remote, 60.0)
 

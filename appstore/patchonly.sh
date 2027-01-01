@@ -99,26 +99,65 @@ $BB rm -rf "$T"
 EOF
 $BB chmod 644 "$DATA/pocarm.sh" 2>/dev/null
 
-# --- persistence: gated BBC Sounds package + desc cache + poc_local ---------
-# The PC deploy uploads the gated package built by webview/tools/build_pkg.py.
-# Staging it makes BBC Sounds the PC-free reroot wrapper after the next boot:
-# main.brs serves pkg:/html/poc.html when persist:/poc_local is "1", and that
-# page execs /pkg:/lib/launcher (no PC or DNS needed).  desc-patched.gz makes
-# the boot sync keep this zip instead of re-downloading stock.
-if [ -f /tmp/own/581836-gated.zip ]; then
-  $BB mkdir -p /proc/1/root/nvram/plugins 2>/dev/null
-  if $BB cp -f /tmp/own/581836-gated.zip /proc/1/root/nvram/plugins/581836.zip 2>/dev/null; then
-    echo "== persistence: staged gated BBC Sounds package"
-    if [ -f /tmp/own/desc-patched.gz ]; then
-      # Fallback seed only: the live /nvram/desc_cache.json.gz is patched on
-      # device by store setup.sh (match_desc_cache) so it keeps the device's
-      # current catalog version instead of being replaced by an old snapshot.
-      $BB cp -f /tmp/own/desc-patched.gz /proc/1/root/nvram/appstore/desc-patched.gz 2>/dev/null
+# --- persistence: selected method (bootHook default, gated backup) ----------
+# persistence.method comes from config.jsonc via deploy.sh -> restore.sh and
+# is uploaded as /tmp/own/persist_method. The RootKu boot hook is the default;
+# the gated BBC Sounds wrapper is only staged/armed when asked for.
+PERSIST_METHOD="bootHook"
+if [ -f /tmp/own/persist_method ]; then
+  PERSIST_METHOD=$($BB head -n 1 /tmp/own/persist_method 2>/dev/null | $BB tr -d '\r\n ')
+fi
+case "$PERSIST_METHOD" in
+  gated|gatedPackage|bbcSounds|sounds) PERSIST_METHOD=gated ;;
+  *) PERSIST_METHOD=bootHook ;;
+esac
+echo "== persistence: method $PERSIST_METHOD"
+
+# Gated BBC Sounds package (backup method): the PC deploy uploads the package
+# built by webview/tools/build_pkg.py. Staging it makes BBC Sounds the PC-free
+# reroot wrapper after the next boot: main.brs serves pkg:/html/poc.html when
+# persist:/poc_local is "1", and that page execs /pkg:/lib/launcher (no PC or
+# DNS needed). desc-patched.gz makes the boot sync keep this zip instead of
+# re-downloading stock.
+if [ "$PERSIST_METHOD" = gated ]; then
+  if [ -f /tmp/own/581836-gated.zip ]; then
+    $BB mkdir -p /proc/1/root/nvram/plugins 2>/dev/null
+    Z=/proc/1/root/nvram/plugins/581836.zip
+    # Atomic replace: the running BBC Sounds wrapper is still mounted from the
+    # old zip through dm-auth, which verifies the file's current bytes on every
+    # read.  Writing the zip in place (cp -f) changes the bytes under that live
+    # Merkle mapping, so the next plugin scan fails with "root dm-auth:
+    # corrupted ... marked for deletion" and the reboot deletes the zip ("can't
+    # open app").  A rename swaps in a new inode and leaves the running mount's
+    # old inode intact; the next mount reads the new file cleanly.
+    if $BB cmp -s /tmp/own/581836-gated.zip "$Z" 2>/dev/null; then
+      echo "== persistence: gated BBC Sounds package already staged"
+      $BB sh "$DATA/pocarm.sh" "$BB" arm
+    elif $BB cp -f /tmp/own/581836-gated.zip "$Z.new" 2>/dev/null; then
+      $BB chown 501:501 "$Z.new" 2>/dev/null
+      $BB chmod 600 "$Z.new" 2>/dev/null
+      if $BB mv -f "$Z.new" "$Z" 2>/dev/null; then
+        echo "== persistence: staged gated BBC Sounds package (atomic)"
+        if [ -f /tmp/own/desc-patched.gz ]; then
+          # Fallback seed only: the live /nvram/desc_cache.json.gz is patched on
+          # device by store setup.sh (match_desc_cache) so it keeps the device's
+          # current catalog version instead of being replaced by an old snapshot.
+          $BB cp -f /tmp/own/desc-patched.gz /proc/1/root/nvram/appstore/desc-patched.gz 2>/dev/null
+        fi
+        $BB sh "$DATA/pocarm.sh" "$BB" arm
+      else
+        $BB rm -f "$Z.new" 2>/dev/null
+        echo "!! persistence: could not stage gated BBC Sounds package"
+      fi
+    else
+      echo "!! persistence: could not stage gated BBC Sounds package"
     fi
-    $BB sh "$DATA/pocarm.sh" "$BB" arm
   else
-    echo "!! persistence: could not stage gated BBC Sounds package"
+    echo "!! persistence: gated method selected but /tmp/own/581836-gated.zip is missing"
   fi
+else
+  echo "== persistence: bootHook selected (gated BBC Sounds backup not staged)"
+  [ -f "$DATA/pocarm.sh" ] && $BB sh "$DATA/pocarm.sh" "$BB" disarm >/dev/null 2>&1
 fi
 # The descriptor cache is NOT overwritten here: store setup.sh patches the
 # live /nvram/desc_cache.json.gz on the fly (only the 581836 record's
@@ -130,8 +169,9 @@ fi
 POC_PC=${POC_PC:-$(cat /nvram/tmp/pc_ip 2>/dev/null)}
 POC_PC=${POC_PC:-$(sed -n 's/^nameserver //p' /etc/resolv.conf 2>/dev/null | head -n 1)}
 # Controlled from the PC: while http://$POC_PC:8898/local_on exists, arm the
-# local exploit page.  Remove it to disarm.
-if [ -n "$POC_PC" ] && $BB wget -q -O /tmp/poc_local_on "http://$POC_PC:8898/local_on" 2>/dev/null; then
+# local exploit page (gated backup method only).  Remove it to disarm.
+if [ "$PERSIST_METHOD" = gated ] && [ -n "$POC_PC" ] && \
+   $BB wget -q -O /tmp/poc_local_on "http://$POC_PC:8898/local_on" 2>/dev/null; then
   $BB sh "$DATA/pocarm.sh" "$BB" arm
 fi
 

@@ -24,6 +24,8 @@
 #   network.backendPort     internal webview server port (3002)
 #   pcIp                    PC LAN address ("" = autodetect via webview/tools/devnet.py)
 #   setup.installAppstore   also deploy the appstore repo (needs the device)
+#   persistence.method      persistent root: "bootHook" (default) or "gated"
+#                           (BBC Sounds backup); see README.md Persistence
 #   setup.reboot            false = never prompt for a reboot (or use --no-reboot;
 #                           note the device may still have the hostname cached)
 #   listeners.externalTerm  root terminal after root (tools/root_patch.py)
@@ -124,6 +126,11 @@ ROOT_PORT=${ROOT_PORT:-5566}
 ECP_MODE=$(cfg device ecpMode)
 DEVMODE=$(cfg device developerMode)
 LAUNCH_APP=$(cfg device launchApp)
+PERSIST_METHOD=$(cfg persistence method)
+case "$PERSIST_METHOD" in
+  gated|gatedPackage|bbcSounds|sounds) PERSIST_METHOD=gated ;;
+  *) PERSIST_METHOD=bootHook ;;
+esac
 VERBOSE=$([ "$(cfg verboseLogs)" = "True" ] && echo 1 || echo 0)
 
 # ./setup.sh [-h] [-v] [start|stop|restart|status] [nowtv-ip]
@@ -496,8 +503,9 @@ start() {
 
   deploy_rc=0
   if [ "$INSTALL_APPSTORE" = "True" ]; then
-    say "Installing appstore on $DEVICE_IP: appstore/deploy.sh"
-    ( cd "$ROOT/appstore" && DEVICE_IP="$DEVICE_IP" KEEP_ROOT_LISTENER=1 POC_RUN="$RUN" ./deploy.sh ) ||
+    say "Installing appstore on $DEVICE_IP: appstore/deploy.sh (persistence: $PERSIST_METHOD)"
+    ( cd "$ROOT/appstore" && DEVICE_IP="$DEVICE_IP" KEEP_ROOT_LISTENER=1 POC_RUN="$RUN" \
+      PERSIST_METHOD="$PERSIST_METHOD" ./deploy.sh ) ||
       deploy_rc=$?
   else
     say "Appstore install: disabled (setup.installAppstore=false)"
@@ -568,8 +576,13 @@ start() {
       term="  terminal: python3 webview/tools/termsh.py"
     fi
     say "rooted - store UI: http://$DEVICE_IP:18080/  token: ${store_tok:-unknown}$term"
-    if [ -n "$rootlog" ] && grep -q 'persistence: staged gated' "$rootlog" 2>/dev/null; then
-      say "persistence: BBC Sounds 581836 staged - reboot the NowTV, then open BBC Sounds to re-root PC-free"
+    if [ "$PERSIST_METHOD" = "bootHook" ]; then
+      say "persistence: RootKu boot hook - after reboot connect to :8023 (uid 0, no app/DNS needed)"
+      if [ -n "$rootlog" ] && grep -q 'persistence: staged gated' "$rootlog" 2>/dev/null; then
+        say "persistence: note: gated BBC Sounds was also staged (legacy backup)"
+      fi
+    elif [ -n "$rootlog" ] && grep -q 'persistence: staged gated' "$rootlog" 2>/dev/null; then
+      say "persistence: gated BBC Sounds 581836 staged (backup method) - reboot the NowTV, then open BBC Sounds to re-root PC-free"
     elif [ -z "$rootlog" ] && [ "$devweb_up" = 1 ]; then
       say "persisted device: the on-device chain ran (devweb :80 up; see /nvram/appstore/run/setup.log)"
     else

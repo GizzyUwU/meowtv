@@ -712,69 +712,6 @@ uilog)
     [ -f "$L" ] && txt=$("$BB" tail -n 200 "$L" 2>/dev/null | "$BB" tr '\n' '|')
     ok "\"log\":$(json_str "$txt")"
     ;;
-mirror)
-    # Screen mirroring diagnostics (read-only): helper status + log, P2P
-    # station list, the supplicant's wfd-device / lease notify files.
-    m_status=$("$BB" wget -q -O - http://127.0.0.1:8899/status 2>/dev/null)
-    m_pid=$(pidof mirror-sink 2>/dev/null)
-    m_log=""
-    for f in /tmp/appstore/run/mirror.log /tmp/mirror.log; do
-        [ -f "$f" ] && m_log=$("$BB" tail -n 60 "$f" 2>/dev/null | "$BB" tr '\n' '|') && break
-    done
-    m_dev=""; [ -f /tmp/wfd-device ] && m_dev=$("$BB" cat /tmp/wfd-device 2>/dev/null)
-    m_ip=""; [ -f /tmp/app/p2p-source-ip ] && m_ip=$("$BB" cat /tmp/app/p2p-source-ip 2>/dev/null)
-    m_dhcp=""; [ -f /tmp/udhcpd.log ] && m_dhcp=$("$BB" tail -n 12 /tmp/udhcpd.log 2>/dev/null | "$BB" tr '\n' '|')
-    m_sta=""; [ -x /usr/sbin/iw ] && m_sta=$(/usr/sbin/iw dev wlan1 station dump 2>/dev/null | "$BB" head -n 30 | "$BB" tr '\n' '|')
-    m_wpa=""; [ -x /usr/sbin/wpa_cli ] && m_wpa=$(/usr/sbin/wpa_cli -i wlan1 status 2>/dev/null | "$BB" head -n 8 | "$BB" tr '\n' '|')
-    m_cfg=""
-    for k in Miracast/Enabled Miracast/EnabledNew Miracast/EnabledMode Miracast/Permitted; do
-        m_cfg="$m_cfg$k=$(/bin/linkdbedit /nvram/system.conf.db -g "$k" 2>/dev/null | "$BB" tr -d '\r\n');"
-    done
-    m_ovr=""
-    [ -x /bin/ConfigService ] && m_ovr=$(/bin/ConfigService -lo 2>/dev/null | "$BB" tr '\n' '|')
-    m_ps=""
-    m_ps=$("$BB" ps 2>/dev/null | "$BB" grep -iE "Application|Media|Player|mirror|mongoose|curl" | "$BB" head -n 12 | "$BB" tr '\n' '|')
-    m_mp=""
-    if [ -x /bin/ConfigService ]; then
-        for k in fw.mp.max-buffer-level fw.mp.prebufdurationlimit fw.mp.liveprebufferinglimit fw.mp.min-frontbuffer fw.mp.reduced-latency.allow fw.mp.reduced-latency.threshold fw.mp.mp4.vprebufdur fw.mp.mdisrc.vprebufdur fw.mp.prebuff-duration.algo.live fw.mp.prebuff-duration.params.live fw.mp.repl.minbufferlevel fw.mp.repl.prebuftimeout fw.mp.vchunkbuflimitkb fw.mp.hls.vprebufdur fw.mp.hls.prebuf-cushion fw.mp.hls.min-seconds-from-live fw.mp.hls.min-target-durations-from-live fw.mp.hls.enable-low-latency; do
-            v=$(/bin/ConfigService -gs "$k=__UNSET__" 2>/dev/null | "$BB" tr '\n' ' ')
-            m_mp="$m_mp$k=$v;"
-        done
-    fi
-    ok "\"status\":$(json_str "$m_status"),\"pid\":$(json_str "$m_pid"),\"log\":$(json_str "$m_log"),\"wfd_device\":$(json_str "$m_dev"),\"source_ip\":$(json_str "$m_ip"),\"udhcpd\":$(json_str "$m_dhcp"),\"stations\":$(json_str "$m_sta"),\"wpa\":$(json_str "$m_wpa"),\"cfg\":$(json_str "$m_cfg"),\"overrides\":$(json_str "$m_ovr"),\"mpflags\":$(json_str "$m_mp"),\"ps\":$(json_str "$m_ps")"
-    ;;
-mirrorctl)
-    # Control the Miracast sink helper (token required):
-    #   op=restart -> restart /tmp/appstore/bin/mirror-sink, e.g. after a
-    #   selfupdate installed a new helper, and report its status.
-    [ "$REQUEST_METHOD" = POST ] || fail "POST required"
-    m_op=$(qs_get op 2>/dev/null || true)
-    case "$m_op" in
-        restart)
-            [ -x "$RT/bin/mirror-sink" ] || fail "mirror-sink missing"
-            m_bps=$(qs_get bps 2>/dev/null || true)
-            case "$m_bps" in ''|*[!0-9]*) m_bps="" ;; esac
-            m_pts=$(qs_get pts 2>/dev/null || true)
-            case "$m_pts" in ''|*[!0-9]*) m_pts="" ;; esac
-            [ -f "$AC/run/mirror.pid" ] && "$BB" kill "$("$BB" cat "$AC/run/mirror.pid" 2>/dev/null)" 2>/dev/null
-            for p in $(pidof mirror-sink 2>/dev/null); do "$BB" kill "$p" 2>/dev/null; done
-            "$BB" sleep 1
-            for p in $(pidof mirror-sink 2>/dev/null); do "$BB" kill -9 "$p" 2>/dev/null; done
-            "$BB" mkdir -p "$AC/run" "$RT/run"
-            "$BB" setsid "$BB" sh -c \
-                "HLS_DIR=/tmp/mirror HTTP_PORT=8899 RTP_PORT=1028 LIVE_TS_BPS=$m_bps PTS_START_MS=$m_pts exec /tmp/appstore/bin/mirror-sink >> /tmp/appstore/run/mirror.log 2>&1" \
-                >/dev/null 2>&1 < /dev/null &
-            "$BB" sleep 1
-            newp=$(pidof mirror-sink 2>/dev/null)
-            [ -n "$newp" ] && printf '%s\n' "$newp" > "$AC/run/mirror.pid" 2>/dev/null
-            m_status=$("$BB" wget -q -O - http://127.0.0.1:8899/status 2>/dev/null)
-            m_log=""
-            [ -f "$RT/run/mirror.log" ] && m_log=$("$BB" tail -n 8 "$RT/run/mirror.log" 2>/dev/null | "$BB" tr '\n' '|')
-            ok "\"pid\":$(json_str "$newp"),\"status\":$(json_str "$m_status"),\"log\":$(json_str "$m_log")"
-            ;;
-        *) fail "unknown op (use restart)" ;;
-    esac
-    ;;
 status)
     npk=0
     for f in "$LIB"/*.zip "$LIB"/*.pkg; do [ -f "$f" ] && npk=$((npk + 1)); done

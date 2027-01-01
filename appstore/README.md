@@ -20,9 +20,6 @@ on your phone/PC or from the store channel on the TV.
     store/            the device-side daemon + web UI (see store/README.md)
     selector/         the on-TV store channel (SceneGraph): app list, posters,
                       and a per-launch PIN that unlocks the web UI
-    (../screen-mirror) Miracast sink helper + Screen Mirror channel (sibling
-                      dir, MIRROR_DIR override); bundled as bin/mirror-sink +
-                      tools/mirror.zip
     selector.sh       build the selector package (and upload it if STORE_TOKEN)
     patchonly.sh      device script: patch libSecurity, start the store
     restore.sh        full PC-side chain: harness -> root -> patch -> install
@@ -47,7 +44,19 @@ the TV store channel from `selector/` into the bundle as
 `tools/gizzy-store.zip`, and the device's `setup.sh` syncs it into
 `library/gizzy-store.zip` and installs it into the dev slot — so a fresh
 device gets the daemon, helper and TV channel from one `./setup.sh` run.
-It also rebuilds the gated BBC Sounds 581836 persistence package
+Persistence is selected by `config.jsonc` `persistence.method`: `"bootHook"`
+is the default and ships `store/persist_boot/` (the RootKu boot hook — the
+`safe_mode_util.sh` `eval` hook from
+[RootKu](https://garbagebuild.github.io/rootku.html)
+([source](https://github.com/ghostlabsus/rootku)) — uid 0 shell on `:8023` at
+boot) with bundle `persist_method=bootHook`; its `onboot.sh`
+re-runs the store setup/install on every boot when the bundled
+`setup.installAppstore` (`install_appstore`) is true, reapplying the bundled
+`device.bootApp` (`bootapp`). The bundle also ships the compressed static
+busybox (`busybox.gz`) and `patch6` payload (`patch6.gz`) so the boot hook can
+patch the fresh Application process, start the store daemon and install the
+dev channel after `/tmp` is cleared. The gated BBC Sounds path is the backup and is only
+built/staged when the config asks for `"gated"`.  In `"gated"` mode `deploy.sh` rebuilds the 581836 package
 (`webview/tools/build_pkg.py`) and uploads it with the matching desc cache;
 `patchonly.sh` stages `/nvram/plugins/581836.zip` + `/nvram/desc_cache.json.gz`
 and arms `persist:/poc_local`, so after the next reboot opening BBC Sounds

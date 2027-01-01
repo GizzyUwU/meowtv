@@ -125,9 +125,13 @@ def extract_payload(src, tlv_off, tmp):
 
 
 def build_sqfs(tree, out_sfs):
+    # Fixed timestamps make the forged package reproducible: live_patch.py
+    # compares the device's zip hash with this build to decide whether the
+    # stock/catalog changed, so identical inputs must give an identical zip.
     subprocess.run(["mksquashfs", tree, out_sfs, "-comp", "zstd",
                     "-Xcompression-level", "19",
                     "-b", "131072", "-no-xattrs", "-all-root",
+                    "-all-time", "1656097963", "-mkfs-time", "1656097963",
                     "-quiet", "-no-progress"], check=True)
     return os.path.getsize(out_sfs)
 

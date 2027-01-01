@@ -16,7 +16,8 @@
 #
 # Env:
 #   STORE_ZIP     local zip of appstore/store to deploy (see deploy.sh)
-#   STORE_GATED   gated BBC Sounds 581836 persistence package (optional)
+#   STORE_PERSIST_METHOD  persistence.method: bootHook (default) or gated
+#   STORE_GATED   gated BBC Sounds 581836 persistence package (gated method only)
 #   STORE_DESC    matching desc_cache.json.gz for the gated package (optional)
 #   WEBVIEW_DIR   path to the webview repo (default ../webview)
 #   DEVICE_IP     NowTV/Roku IP (default: config.jsonc device.ip, else SSDP)
@@ -30,6 +31,15 @@ DEV=${DEVICE_IP:-${2:-}}
 [ -n "$DEV" ] || DEV=$($DEVNET device 2>/dev/null || true)
 [ -n "$DEV" ] || { echo "no device IP (pass it, set DEVICE_IP, or set device.ip in config.jsonc)"; exit 1; }
 APP=$($DEVNET cfg device.launchApp 2>/dev/null || true)
+PERSIST_METHOD=${STORE_PERSIST_METHOD:-${PERSIST_METHOD:-}}
+if [ -z "$PERSIST_METHOD" ]; then
+  PERSIST_METHOD=$($DEVNET cfg persistence.method 2>/dev/null || true)
+fi
+case "$PERSIST_METHOD" in
+  gated|gatedPackage|bbcSounds|sounds) PERSIST_METHOD=gated ;;
+  *) PERSIST_METHOD=bootHook ;;
+esac
+export PERSIST_METHOD
 PKG=${1:-}
 if [ -n "$PKG" ]; then
   [ -f "$PKG" ] || PKG="$AP/$PKG"
@@ -274,12 +284,16 @@ ROOT_LOG=$TMP/root.log
 INSTALL_HTML=$TMP/install.html
 echo "== log: $ROOT_LOG"
 [ -d "$POC_RUN" ] && printf '%s\n' "$ROOT_LOG" > "$POC_RUN/last-rootlog" 2>/dev/null
-EXTRA=""
-[ -n "${STORE_ZIP:-}" ] && EXTRA="$STORE_ZIP:/tmp/own/store.zip"
-[ -n "${STORE_GATED:-}" ] && [ -f "$STORE_GATED" ] &&
-  EXTRA="$EXTRA $STORE_GATED:/tmp/own/581836-gated.zip"
-[ -n "${STORE_DESC:-}" ] && [ -f "$STORE_DESC" ] &&
-  EXTRA="$EXTRA $STORE_DESC:/tmp/own/desc-patched.gz"
+printf '%s\n' "$PERSIST_METHOD" > "$TMP/persist_method"
+echo "== persistence method: $PERSIST_METHOD"
+EXTRA="$TMP/persist_method:/tmp/own/persist_method"
+[ -n "${STORE_ZIP:-}" ] && EXTRA="$EXTRA $STORE_ZIP:/tmp/own/store.zip"
+if [ "$PERSIST_METHOD" = gated ]; then
+  [ -n "${STORE_GATED:-}" ] && [ -f "$STORE_GATED" ] &&
+    EXTRA="$EXTRA $STORE_GATED:/tmp/own/581836-gated.zip"
+  [ -n "${STORE_DESC:-}" ] && [ -f "$STORE_DESC" ] &&
+    EXTRA="$EXTRA $STORE_DESC:/tmp/own/desc-patched.gz"
+fi
 DEVICE_IP="$DEV" python3 tools/root_patch.py "$AP/patchonly.sh" $EXTRA > "$ROOT_LOG" 2>&1 &
 RP=$!
 # root_patch keeps listening for the next drop shell.  Free the drop/:5566

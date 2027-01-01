@@ -26,21 +26,36 @@ normal root-namespace paths:
       backup/<id>.orig.zip    donor package saved before a slot is borrowed
       store.sh                start/stop/status source
       setup.sh                materialize /tmp/appstore and start
+      persist_method          bootHook (default) or gated (from config)
+      install_appstore        1/0 from config setup.installAppstore
+      bootapp                 persisted device.bootApp value
+      busybox.gz              compressed static busybox for the boot hook
+      patch6.gz               compressed patch6 hasPerm bypass for boot installs
+      persist_boot/           RootKu hook + onboot auto-install action
       kmsglog.sh              bounded kernel-log capture (512 KB cap, 5 min)
       run/                    logs: kmsg.log (+.1), hb.log, hang.log, steps.log,
-                              install.log, appwatch.log (capped), *.prev.log
+                              install.log, appwatch.log, boot.log (capped),
+                              *.prev.log
 
     /tmp/appstore/            runtime in real root's tmpfs (exec, recreated
                               each root cycle, wiped on reboot)
-      bin/busybox             copied from the chain's /tmp/own/busybox
+      bin/busybox             copied from /tmp/own/busybox
       www/...                 copied from /nvram/appstore/www
       store.sh                copied from /nvram/appstore/store.sh
       run/httpd.pid
       run/httpd.log
 
-The static busybox is no longer persisted in /nvram (saves 1.8 MB): the root
-chain always supplies `/tmp/own/busybox`, which `setup.sh` copies into the
-runtime `/tmp/appstore/bin/busybox`.  `setup.sh` also prunes orphaned store
+The uncompressed static busybox is not persisted in /nvram: the exploit chain
+supplies `/tmp/own/busybox`, while the store bundle ships `busybox.gz` for the
+boot hook.  `setup.sh` uses `/tmp/own/busybox` if present and otherwise
+restores `busybox.gz` into `/tmp/own/busybox` (the stock rootfs busybox lacks
+`httpd`), then copies it into the runtime `/tmp/appstore/bin/busybox`.  The
+bundle likewise ships `patch6.gz`; `setup.sh` extracts it to `/tmp/own/patch6`
+when the chain did not upload one, so boot-time setup can re-apply the
+`AuthToken::hasPerm` bypass to the fresh Application process before installing
+the dev channel.  In `bootHook` mode `/nvram/persist_boot/onboot.sh` runs
+`setup.sh` on every boot when `install_appstore` is 1, recreating the runtime
+and reinstalling the Gizzy Store channel; see `persist_boot/README.md`.  `setup.sh` also prunes orphaned store
 artifacts on every run (icons/data snapshots for packages no longer in the
 library, old `data/*/snap-*.tar` appwatch tarballs, `*.prev.log`/rotated logs,
 oversized logs trimmed to 64 KB, donor backups for slots no longer assigned)
@@ -83,10 +98,6 @@ and are never copied to /tmp.
                                                     snapshots + devlib.name)
     GET  /cgi-bin/api/fetch?b64=<base64url url>&name=<pkg>&t=...
                                                     (device downloads http:// URL)
-    GET  /cgi-bin/api/mirror?t=...                  (Miracast sink diagnostics:
-                                                    helper status/log, wfd-device,
-                                                    lease IP, stations, wpa, cfg)
-    POST /cgi-bin/api/mirrorctl?op=restart&t=...    (restart mirror-sink helper)
 
 Loopback is NOT blanket-trusted: a sideloaded app runs on this device and can
 call `127.0.0.1:18080` too. Only the actions the on-TV store channel and the
@@ -293,27 +304,46 @@ token.  `setup.sh` materializes the real root's `/tmp/appstore` and starts the
 daemon inside `chroot /proc/1/root`.  On a factory-reset device it also sets
 `Developer/Installer` + `Developer/Agree` in `/nvram/system.conf.db` (the
 dev-installer watcher gate), restarts Application once, and re-runs patch6 on
-the new Application pid so the hasPerm bypass is still in place.  The same
-deploy also stages the gated
-BBC Sounds persistence package (`/nvram/plugins/581836.zip` +
-`/nvram/desc_cache.json.gz`) and arms `persist:/poc_local`, so after a reboot
-opening BBC Sounds runs the PC-free launcher, which re-runs `patchonly.sh` and
-`setup.sh` to start the daemon and reinstall the TV channel.  On every root
-cycle `setup.sh` (`match_desc_cache`) generates the patched descriptor cache
-ON THE FLY from the device's CURRENT `/nvram/desc_cache.json.gz`: it changes
-only the 581836 record's `sha256`/`sz` to the installed gated zip, keeping
-every other field and record (including the catalog version), so newer
-catalog updates are not reverted to an old snapshot.  `desc-patched.gz` in
-`/nvram/appstore/` is only the fallback seed used when desc_cache is missing.
-That matching record is the whole persistence mechanism: at boot the device
-reports the same plugin status to the cloud ("No plugins update"), so the
-boot sync never fetches `channels.roku.com` and the gated zip survives.  No
-DNS hijack, no DNS blocking and no fw.* flags are needed.
+the new Application pid so the hasPerm bypass is still in place.  The bundle
+carries `persist_method` from `config.jsonc` `persistence.method`,
+`install_appstore` from `setup.installAppstore`, `bootapp` from
+`device.bootApp`, the compressed static busybox (`busybox.gz`) and the
+compressed `patch6` payload (`patch6.gz`).  With the default `"bootHook"`,
+`setup.sh` installs `store/persist_boot/` (hook, `rs`, `onboot.sh`) into
+`/nvram/persist_boot` and arms the RootKu `/nvram/bootloop_recovery.cfg` hook
+(the `safe_mode_util.sh` `eval` hook from
+[RootKu](https://garbagebuild.github.io/rootku.html),
+[source](https://github.com/ghostlabsus/rootku); main-namespace uid 0 on
+`:8023` at boot), and clears any leftover
+`persist:/poc_local`; it does not stage the gated package.  On every boot
+`onboot.sh` follows the persisted config: when `install_appstore=1` and the
+method is `bootHook`, it waits for Application, restores `/tmp/own/busybox`
+from `busybox.gz`, and re-runs `setup.sh` to start the store daemon, re-apply
+`bootapp`, patch the new Application process with `patch6`, and reinstall the
+Gizzy Store channel (log: `/nvram/appstore/run/boot.log`).  An active
+exploit-chain `setup.sh` holds `/tmp/appstore.setup.lock`, so the hook does
+not launch a second one.  With `"gated"` (backup) the deploy also stages the
+gated BBC Sounds persistence package
+(`/nvram/plugins/581836.zip` + `/nvram/desc_cache.json.gz`)
+and arms `persist:/poc_local`, so after a reboot opening BBC Sounds runs the
+PC-free launcher, which re-runs `patchonly.sh` and `setup.sh` to start the
+daemon and reinstall the TV channel.  On every root cycle in that mode
+`setup.sh` (`match_desc_cache`) generates the patched descriptor cache ON THE
+FLY from the device's CURRENT `/nvram/desc_cache.json.gz`: it changes only the
+581836 record's `sha256`/`sz` to the installed gated zip, keeping every other
+field and record (including the catalog version), so newer catalog updates are
+not reverted to an old snapshot.  `desc-patched.gz` in `/nvram/appstore/` is
+only the fallback seed used when desc_cache is missing.  That matching record
+is the whole gated persistence mechanism: at boot the device reports the same
+plugin status to the cloud ("No plugins update"), so the boot sync never
+fetches `channels.roku.com` and the gated zip survives.  No DNS hijack, no DNS
+blocking and no fw.* flags are needed.
 `setup.sh` does not write flags to `ServiceConfig.json` (that file is the
 cloud config cache, not the override store); it only removes a leftover
-`fw.channels.force-keep-list` override from older builds.  Without that
-package, a plain reboot needs a new root cycle (`restore.sh` without a
-package) to start the daemon again from the files already in `/nvram`.
+`fw.channels.force-keep-list` override from older builds.  In `"bootHook"` mode
+the daemon/channel are restored on every boot by `onboot.sh` when
+`install_appstore=1`; in `"gated"` mode opening BBC Sounds runs the PC-free
+chain to do the same.
 
 ## App data snapshots (registry helper)
 

@@ -7,12 +7,28 @@
 # is noexec).  The daemon itself is launched with chroot /proc/1/root so it
 # runs in the real root namespace and sees /nvram, /tmp and /www directly.
 #
-# Expects /tmp/own/busybox from the root harness.  Idempotent.
+# Expects /tmp/own/busybox from the root harness, or restores it from
+# /nvram/appstore/busybox.gz (the boot-hook path, where /tmp is fresh and the
+# rootfs busybox has no httpd/chroot applets).  Idempotent.
 # The PC-free chain execs us with an empty environment: always set PATH.
 PATH=/bin:/usr/bin:/usr/sbin:/sbin
 export PATH
 BB=/tmp/own/busybox
 [ -x "$BB" ] || BB=/tmp/appstore/bin/busybox
+if [ ! -x "$BB" ] && [ -f /nvram/appstore/busybox.gz ]; then
+    /bin/busybox mkdir -p /tmp/own 2>/dev/null
+    if /bin/busybox gzip -dc /nvram/appstore/busybox.gz > /tmp/own/busybox.new 2>/dev/null &&
+       /bin/busybox chmod 755 /tmp/own/busybox.new 2>/dev/null &&
+       /bin/busybox mv -f /tmp/own/busybox.new /tmp/own/busybox 2>/dev/null; then
+        BB=/tmp/own/busybox
+    else
+        /bin/busybox rm -f /tmp/own/busybox.new 2>/dev/null
+    fi
+fi
+if [ ! -x "$BB" ]; then
+    echo "!! no usable busybox (missing /tmp/own/busybox and busybox.gz)"
+    exit 1
+fi
 # The runtime dir is recreated below; if the only busybox is inside it, keep a
 # copy outside first.
 case "$BB" in
@@ -22,6 +38,25 @@ case "$BB" in
             "$BB" cp -f "$BB" /tmp/own/busybox 2>/dev/null && BB=/tmp/own/busybox
         fi ;;
 esac
+# Single-instance guard: the boot hook and an exploit chain can overlap.
+SETUP_LOCK=/tmp/appstore.setup.lock
+if "$BB" mkdir "$SETUP_LOCK" 2>/dev/null; then
+    :
+else
+    old=$("$BB" cat "$SETUP_LOCK/pid" 2>/dev/null)
+    if [ -n "$old" ] && "$BB" kill -0 "$old" 2>/dev/null; then
+        echo "!! setup.sh already running (pid $old); exiting"
+        exit 0
+    fi
+    "$BB" rm -rf "$SETUP_LOCK" 2>/dev/null
+    if ! "$BB" mkdir "$SETUP_LOCK" 2>/dev/null; then
+        echo "!! could not acquire $SETUP_LOCK; exiting"
+        exit 0
+    fi
+fi
+echo $$ > "$SETUP_LOCK/pid" 2>/dev/null
+trap '"$BB" rm -rf "$SETUP_LOCK" 2>/dev/null' EXIT
+trap '"$BB" rm -rf "$SETUP_LOCK" 2>/dev/null; exit 1' HUP INT TERM
 REAL=${STORE_REAL_ROOT:-/proc/1/root}
 NVRAM=${STORE_NVRAM:-$REAL/nvram}
 DATA=${STORE_ROOT_DATA:-$NVRAM/appstore}
@@ -65,6 +100,9 @@ kill_pidfile() {
         "$BB" kill "$p" 2>/dev/null
     fi
 }
+if [ "${STORE_BOOT:-0}" = 1 ]; then
+    step "boot auto-install start"
+fi
 step "setup start"
 # Unique per-run id: the PC (appstore/restore.sh) reads it from the streamed
 # root log to prove that devweb's /nvram/appstore/run/setup.log belongs to
@@ -255,6 +293,21 @@ apply_boot_app() {
 }
 apply_boot_app
 
+# --- persistence method: bootHook (default) or gated BBC Sounds backup -------
+# The store bundle carries persist_method (written by appstore/deploy.sh from
+# config.jsonc persistence.method). Anything other than "gated" selects the
+# RootKu boot hook; the gated BBC Sounds wrapper is only staged/armed when
+# explicitly requested.
+PERSIST_METHOD=bootHook
+if [ -f "$DATA/persist_method" ]; then
+    PERSIST_METHOD=$("$BB" head -n 1 "$DATA/persist_method" 2>/dev/null | "$BB" tr -d '\r\n ')
+fi
+case "$PERSIST_METHOD" in
+    gated|gatedPackage|bbcSounds|sounds) PERSIST_METHOD=gated ;;
+    *) PERSIST_METHOD=bootHook ;;
+esac
+echo "== persistence: method $PERSIST_METHOD"
+
 # --- on-device persistence: keep the staged 581836 across boots --------------
 # No PC/DNS dependency: the gated package survives the boot sync by itself.
 # The descriptor cache is patched ON DEVICE from the device's CURRENT
@@ -360,13 +413,26 @@ match_desc_cache() {
 stage_gated_package() {
     gp=$DATA/581836-gated.zip
     [ -f "$gp" ] || return 0
-    if ! "$BB" cmp -s "$gp" "$REAL/nvram/plugins/581836.zip" 2>/dev/null; then
-        "$BB" cp -f "$gp" "$REAL/nvram/plugins/581836.zip" && \
-            echo "== persistence: staged gated BBC Sounds package"
+    zipf=$REAL/nvram/plugins/581836.zip
+    if ! "$BB" cmp -s "$gp" "$zipf" 2>/dev/null; then
+        # Atomic replace: the running BBC Sounds mount still holds the old
+        # inode through dm-auth, which verifies the file's current bytes on
+        # every read.  Overwriting the zip in place makes that live Merkle
+        # mapping fail ("root dm-auth: corrupted ... marked for deletion" ->
+        # reboot deletes the zip).  rename() swaps in a new inode and leaves
+        # the running mount's old inode untouched.
+        if "$BB" cp -f "$gp" "$zipf.new" 2>/dev/null; then
+            "$BB" chown 501:501 "$zipf.new" 2>/dev/null
+            "$BB" chmod 600 "$zipf.new" 2>/dev/null
+            if "$BB" mv -f "$zipf.new" "$zipf" 2>/dev/null; then
+                echo "== persistence: staged gated BBC Sounds package (atomic)"
+            fi
+        fi
+        "$BB" rm -f "$zipf.new" 2>/dev/null
     fi
     # Only arm poc_local once the installed zip is this package.  The desc
     # cache is patched on the fly by match_desc_cache below.
-    if "$BB" cmp -s "$gp" "$REAL/nvram/plugins/581836.zip" 2>/dev/null; then
+    if "$BB" cmp -s "$gp" "$zipf" 2>/dev/null; then
         if [ -f "$DATA/pocarm.sh" ]; then
             "$BB" sh "$DATA/pocarm.sh" "$BB" arm 2>/dev/null
         fi
@@ -374,8 +440,76 @@ stage_gated_package() {
     # Keep $DATA/desc-patched.gz as the fallback seed for patchonly.sh.
     "$BB" rm -f "$gp" 2>/dev/null
 }
-stage_gated_package
-match_desc_cache
+if [ "$PERSIST_METHOD" = gated ]; then
+    stage_gated_package
+    match_desc_cache
+else
+    # Boot hook default: do not stage/arm the gated wrapper.  If an older
+    # gated-method run left persist:/poc_local armed, clear it so BBC Sounds
+    # behaves normally; the installed package itself is left untouched.
+    if [ -f "$DATA/pocarm.sh" ]; then
+        "$BB" sh "$DATA/pocarm.sh" "$BB" disarm >/dev/null 2>&1
+    fi
+    "$BB" rm -f "$DATA/581836-gated.zip" 2>/dev/null
+    echo "== persistence: gated BBC Sounds backup not staged (bootHook selected)"
+fi
+
+# --- RootKu-derived boot hook: uid-0 shell at boot, NOT dev=1-gated ----------
+# /bin/safe_mode_util.sh (sourced by /bin/launch_app.sh from /etc/autostart) reads
+# /nvram/bootloop_recovery.cfg and does:
+#   val=$(sed -n "s/^$1=//p" $CONFIG_FILE); eval "$1=$val"
+# as uid 0. BootLoopCount=0$(...) passes the digits-only case check because the
+# substitution prints nothing. This is the only non-dev boot-time code path on
+# the device; it gives a persistent main-namespace root shell on :8023 with no
+# app launch, DNS hijack or exploit needed. The keeper loop in hook.sh restores
+# the cfg when Application/libUILib rewrites it (~25-60 s after launch).
+copy_persist_file() { # copy_persist_file <src> <dst>: atomic, skip if identical
+    [ -f "$1" ] || return 0
+    "$BB" cmp -s "$1" "$2" 2>/dev/null && return 0
+    "$BB" cp -f "$1" "$2.new" 2>/dev/null &&
+        "$BB" chmod 644 "$2.new" 2>/dev/null &&
+        "$BB" mv -f "$2.new" "$2" 2>/dev/null && return 0
+    "$BB" rm -f "$2.new" 2>/dev/null
+    return 1
+}
+install_persist_boot() {
+    src=$DATA/persist_boot
+    [ -f "$src/hook.sh" ] && [ -f "$src/rs" ] || return 0
+    dst=$REAL/nvram/persist_boot
+    "$BB" mkdir -p "$dst" 2>/dev/null || return 0
+    copy_persist_file "$src/hook.sh" "$dst/hook.sh" || return 0
+    copy_persist_file "$src/rs" "$dst/rs" || return 0
+    [ -f "$src/onboot.sh" ] && copy_persist_file "$src/onboot.sh" "$dst/onboot.sh"
+    {
+        echo 'BootLoopCount=0$(sh /nvram/persist_boot/hook.sh >/dev/null 2>&1)'
+        echo 'RescueUI_BootLoopThreshold=0'
+        echo 'RescueUI_RecoveryEnabled=false'
+        echo 'WDBootCount=0'
+    } > "$dst/payload.cfg.tmp" 2>/dev/null
+    if [ -s "$dst/payload.cfg.tmp" ] && "$BB" mv -f "$dst/payload.cfg.tmp" "$dst/payload.cfg" 2>/dev/null; then
+        cfg=$REAL/nvram/bootloop_recovery.cfg
+        if ! "$BB" cmp -s "$dst/payload.cfg" "$cfg" 2>/dev/null; then
+            "$BB" cp -f "$dst/payload.cfg" "$cfg.armed" 2>/dev/null &&
+                "$BB" mv -f "$cfg.armed" "$cfg" 2>/dev/null &&
+                echo "== persistence: RootKu boot hook armed (uid 0 on :8023 at boot)"
+        else
+            echo "== persistence: RootKu boot hook cfg already armed"
+        fi
+    else
+        echo "!! persistence: could not write $dst/payload.cfg"
+        return 0
+    fi
+    # Start the keeper + :8023 shell now, in the real root namespace, so the
+    # cfg stays armed across the libUILib rewrite even before the next reboot.
+    "$BB" chroot "$REAL" /bin/busybox sh /nvram/persist_boot/hook.sh \
+        </dev/null >/dev/null 2>&1
+    echo "== persistence: boot hook active (main-ns root shell :8023 + cfg keeper)"
+}
+if [ "$PERSIST_METHOD" = bootHook ]; then
+    install_persist_boot
+else
+    echo "== persistence: RootKu boot hook not installed (gated backup selected)"
+fi
 
 echo "== store setup: $DATA (runtime /tmp/appstore in real root)"
 "$BB" mkdir -p "$DATA/bin" "$DATA/library" "$DATA/www" "$RT/bin" "$RT/run"
@@ -388,8 +522,9 @@ if [ ! -c /dev/null ]; then
     "$BB" chmod 666 /dev/null 2>/dev/null
 fi
 
-# The static busybox is no longer persisted in /nvram (1.8 MB): the chain
-# always supplies /tmp/own/busybox and it is copied to the runtime below.
+# The uncompressed static busybox is not persisted in /nvram; the bundle ships
+# busybox.gz as the boot-hook fallback when /tmp/own/busybox is absent.  Keep
+# the runtime copy created from the selected busybox below.
 "$BB" rm -f "$DATA/bin/busybox" 2>/dev/null
 # The store daemon must not expose a command shell: drop legacy rootcmd and
 # pocarm CGIs from persistent www (apps run on this device and can reach
@@ -448,11 +583,9 @@ done
 [ -f "$DATA/slotwatch.sh" ] && "$BB" cp -f "$DATA/slotwatch.sh" "$RT/slotwatch.sh"
 [ -f "$DATA/appwatch.sh" ] && "$BB" cp -f "$DATA/appwatch.sh" "$RT/appwatch.sh"
 [ -f "$DATA/switchapp.sh" ] && "$BB" cp -f "$DATA/switchapp.sh" "$RT/switchapp.sh"
-[ -f "$DATA/bin/mirror-sink" ] && "$BB" cp -f "$DATA/bin/mirror-sink" "$RT/bin/mirror-sink"
 "$BB" cp -r "$DATA/www" "$RT/www"
 "$BB" rm -f "$RT/www/cgi-bin/rootcmd" "$RT/www/cgi-bin/pocarm" 2>/dev/null
 "$BB" chmod 755 "$RT/bin/busybox" "$RT/store.sh" "$RT/www/cgi-bin/api" "$RT/slotwatch.sh" "$RT/switchapp.sh" 2>/dev/null
-[ -f "$RT/bin/mirror-sink" ] && "$BB" chmod 755 "$RT/bin/mirror-sink" 2>/dev/null
 
 # Start inside the real root namespace (chroot to /proc/1/root).
 step "store restart"
@@ -498,9 +631,55 @@ print_store_url
 # owns the DB while it runs, so stop Application FIRST (with the restart
 # marker so autostart brings it back), then edit the DB with linkdbedit, then
 # wait for the new Application and re-apply patch6's hasPerm bypass to its
-# new pid (patchonly.sh copied patch6 to /tmp/own/patch6 in the real root).
+# new pid (patchonly.sh copied patch6 to /tmp/own/patch6 in the real root; on
+# boot the bundle's /nvram/appstore/patch6.gz is extracted there instead).
 # setup.sh runs setsid'd from patchonly.sh, so it survives the Application
 # restart even though the chain app's sandbox closes.
+PATCH6=/tmp/own/patch6
+ensure_patch6() {
+    [ -x "$PATCH6" ] && return 0
+    [ -f "$DATA/patch6.gz" ] || return 1
+    "$BB" mkdir -p /tmp/own 2>/dev/null
+    if "$BB" gzip -dc "$DATA/patch6.gz" > "$PATCH6.new" 2>/dev/null &&
+       "$BB" chmod 755 "$PATCH6.new" 2>/dev/null &&
+       "$BB" mv -f "$PATCH6.new" "$PATCH6" 2>/dev/null; then
+        return 0
+    fi
+    "$BB" rm -f "$PATCH6.new" 2>/dev/null
+    return 1
+}
+# Apply the AuthToken::hasPerm bypass to a running Application pid.  patch6
+# prints PATCH4-DONE after fixing the mapping and then stays alive; wait for
+# the marker (or a short deadline) and kill it.
+patch_application() { # patch_application <pid> <why>
+    p=$1; why=$2
+    ensure_patch6 || { step "patch6 missing ($why)"; return 1; }
+    log=$RUN/patch6.log
+    step "patching Application pid=$p ($why)"
+    "$BB" sleep 2
+    "$PATCH6" "$p" 0x4174a 0x2501ead8 0x2500ead8 > "$log" 2>&1 &
+    p6=$!
+    n=0; ok=0
+    while [ "$n" -lt 40 ]; do
+        if "$BB" grep -qE 'PATCH4-DONE|ALREADY-PATCHED' "$log" 2>/dev/null; then
+            ok=1; break
+        fi
+        "$BB" grep -qE 'PATCH-FAIL|TEST2-FAIL|FAIL ' "$log" 2>/dev/null && break
+        "$BB" kill -0 "$p6" 2>/dev/null || break
+        "$BB" sleep 1
+        n=$((n + 1))
+    done
+    "$BB" kill -9 "$p6" 2>/dev/null
+    wait "$p6" 2>/dev/null
+    if [ "$ok" = 1 ]; then
+        step "patch6 done after ${n}s: $("$BB" grep -E 'PATCH4-DONE|PATCH-OK|ALREADY-PATCHED' "$log" 2>/dev/null | "$BB" tail -n 1)"
+        return 0
+    fi
+    step "patch6 failed after ${n}s: $("$BB" tail -n 1 "$log" 2>/dev/null)"
+    return 1
+}
+ensure_patch6 || step "patch6 not available (patch6.gz missing)"
+APP_PATCHED=0
 NEED_DEV=0
 "$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -d 2>/dev/null |
     "$BB" grep -q '^Developer/Installer=true' || NEED_DEV=1
@@ -556,57 +735,29 @@ if [ "$NEED_DEV" = 1 ]; then
             n=$((n + 1))
         done
         step "Application back pid=${npid:-none}"
-        if [ -n "$npid" ] && [ -x /tmp/own/patch6 ]; then
-            "$BB" sleep 2
-            step "re-patching Application pid=$npid"
-            /tmp/own/patch6 "$npid" 0x4174a 0x2501ead8 0x2500ead8 \
-                > "$RUN/patch6.log" 2>&1 &
-            p6=$!
-            n=0
-            while [ "$n" -lt 40 ] && kill -0 "$p6" 2>/dev/null; do
-                "$BB" sleep 1
-                n=$((n + 1))
-            done
-            kill -9 "$p6" 2>/dev/null
-            step "re-patch done after ${n}s: $("$BB" tail -n 1 "$RUN/patch6.log" 2>/dev/null)"
+        if [ -n "$npid" ] && patch_application "$npid" "after restart"; then
+            APP_PATCHED=1
         fi
     fi
 fi
 
-# --- screen mirroring (Miracast sink) ----------------------------------------
-# The NowTV brand hides Miracast and the box ships without Miracast/EnabledNew,
-# so the firmware does not offer its Wi-Fi Direct group to a phone.  These
-# rows make the firmware start the Wi-Fi Direct GO with the WFD sink IE; the
-# mirror-sink helper in this bundle keeps the Roku P2P pairing window open for
-# a Miracast source (peripheral type 31) and implements the sink itself (RTSP
-# M1-M7 + RTP -> live HLS for the Screen Mirror channel).
-ensure_miracast_cfg() {
-    need=0
-    for kv in "Miracast/Enabled=true" "Miracast/Permitted=true" "Miracast/EnabledNew=true" "Miracast/EnabledMode=allow-all"; do
-        k=${kv%%=*}; v=${kv#*=}
-        cur=$("$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -g "$k" 2>/dev/null | "$BB" tr -d '\r\n')
-        [ "$cur" = "$v" ] || need=1
+# Boot-hook path: Application came up fresh after reboot without the exploit
+# chain's patch6, so its AuthToken::hasPerm check rejects dev installs ("Auth
+# token required") and dev-slot operations.  Patch the running Application on
+# every boot-action run; PC chains already patched it in patchonly.sh
+# (STORE_BOOT is unset), so do not touch them here.
+if [ "${STORE_BOOT:-0}" = 1 ] && [ "$APP_PATCHED" != 1 ]; then
+    npid=""
+    n=0
+    while [ "$n" -lt 30 ]; do
+        npid=$("$BB" pidof Application 2>/dev/null | "$BB" awk '{print $1}')
+        [ -n "$npid" ] && break
+        "$BB" sleep 1
+        n=$((n + 1))
     done
-    if [ "$need" = 1 ]; then
-        step "enabling Miracast sink config"
-        for kv in "Miracast/Enabled=true" "Miracast/Permitted=true" "Miracast/EnabledNew=true" "Miracast/EnabledMode=allow-all"; do
-            k=${kv%%=*}; v=${kv#*=}
-            "$BB" timeout 15 "$BB" chroot "$REAL" /bin/linkdbedit /nvram/system.conf.db -s "$k" "$v" >/dev/null 2>&1
-        done
+    if [ -n "$npid" ] && patch_application "$npid" "boot"; then
+        APP_PATCHED=1
     fi
-}
-ensure_miracast_cfg
-
-# Miracast sink helper: answers the phone's RTSP/WFD handshake on the Wi-Fi
-# Direct interface and publishes the stream as live HLS on 127.0.0.1:8899.
-if [ -x "$RT/bin/mirror-sink" ]; then
-    kill_pidfile "$RUN/mirror.pid" mirror-sink
-    "$BB" chroot "$REAL" /tmp/appstore/bin/busybox setsid \
-        /tmp/appstore/bin/busybox sh -c \
-        'HLS_DIR=/tmp/mirror HTTP_PORT=8899 RTP_PORT=1028 exec /tmp/appstore/bin/mirror-sink >> /tmp/appstore/run/mirror.log 2>&1' \
-        >/dev/null 2>&1 < /dev/null &
-    echo $! > "$RUN/mirror.pid" 2>/dev/null
-    step "mirror sink started"
 fi
 
 # Slot watcher: restores donor channel packages after temporary launches.
@@ -636,15 +787,6 @@ if [ -f "$DATA/tools/gizzy-store.zip" ]; then
     fi
     # The library copy is what install_store.sh uses; drop the bundle copy.
     "$BB" rm -f "$DATA/tools/gizzy-store.zip" 2>/dev/null
-fi
-# Screen Mirror channel (Miracast viewer) ships as tools/mirror.zip.
-if [ -f "$DATA/tools/mirror.zip" ]; then
-    if ! "$BB" cmp -s "$DATA/tools/mirror.zip" "$DATA/library/mirror.zip"; then
-        "$BB" cp -f "$DATA/tools/mirror.zip" "$DATA/library/mirror.zip" 2>/dev/null
-        "$BB" rm -f "$DATA/icons/mirror.zip" "$DATA/icons/mirror.zip.ct" 2>/dev/null
-        echo "== screen mirror channel updated from bundle"
-    fi
-    "$BB" rm -f "$DATA/tools/mirror.zip" 2>/dev/null
 fi
 
 # The dev channel is pruned at boot, so reinstall the TV store channel after

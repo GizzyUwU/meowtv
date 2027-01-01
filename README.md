@@ -48,7 +48,52 @@ The custom app store then allows multiple dev apps to be installed through root.
 
 ### Persistence
 
-For persistence, the stock BBC Sounds package is replaced with a forged, gated version that boot sync can't tell from the stock app: it keeps the stock manifest version and TLV checksum the same, and the store patches the 581836 record in the device's live `/nvram/desc_cache.json.gz` on the fly so its `sha256`/`sz` match the gated zip. At boot the device builds its plugin status from that descriptor cache and sends it to UDC, which answers "No plugins update", so the device never fetches from `channels.roku.com` and never re-downloads the stock package until an app update.
+`config.jsonc` selects the method with `persistence.method`:
+
+- `"bootHook"` (default): **RootKu boot hook** — main-namespace uid 0 at boot,
+  no app/DNS/dev needed. It uses the `safe_mode_util.sh` `eval` boot hook
+  found by the RootKu project
+  ([write-up](https://garbagebuild.github.io/rootku.html),
+  [source](https://github.com/ghostlabsus/rootku)); the `:8023` shell server
+  (`rs`) is RootKu's freestanding static ARM shell server. `/etc/autostart`
+  sources `/bin/launch_app.sh` as root, which sources `/bin/safe_mode_util.sh`;
+  its `params()` reads `/nvram/bootloop_recovery.cfg` and runs
+  `eval "$1=$val"`. A line
+  `BootLoopCount=0$(sh /nvram/persist_boot/hook.sh >/dev/null 2>&1)` therefore
+  runs as uid 0 on every boot — this path is **not** `dev=1`-gated. `hook.sh`
+  serves a root shell on `:8023` (`rs`) and keeps the armed cfg restored when
+  Application/`libUILib` rewrites it. Its `onboot.sh` also follows the
+  persisted config values: when `setup.installAppstore` is true it restores
+  the static busybox from `/nvram/appstore/busybox.gz`, waits for Application,
+  and re-runs `appstore/store/setup.sh` on every boot (extracting the bundled
+  `patch6.gz` to re-apply the hasPerm bypass, then starting the store daemon,
+  applying persisted `device.bootApp`, and reinstalling the Gizzy Store
+  channel after the boot prune). When
+  `setup.installAppstore` is false or `persistence.method` is `"gated"`, that
+  boot auto-install is skipped. Installed by `appstore/store/setup.sh` from
+  `appstore/store/persist_boot/`; see its README. In this mode the gated BBC
+  Sounds package is not built, staged or armed (an existing backup's
+  `persist:/poc_local` flag is cleared).
+- `"gated"` (backup): **Gated BBC Sounds package.** The stock 581836 package
+  is replaced with a forged, gated version that boot sync can't tell from the
+  stock app: it keeps the stock manifest version and TLV checksum the same,
+  and the store patches the 581836 record in the device's live
+  `/nvram/desc_cache.json.gz` on the fly so its `sha256`/`sz` match the gated
+  zip. At boot the device builds its plugin status from that descriptor cache
+  and sends it to UDC, which answers "No plugins update", so the device never
+  fetches from `channels.roku.com` and never re-downloads the stock package
+  until an app update. `deploy.sh` builds/bundles it, `patchonly.sh` and store
+  `setup.sh` stage it atomically and arm `persist:/poc_local`; opening BBC
+  Sounds then re-roots the device PC-free.
+
+Any value other than `"gated"` (aliases `gatedPackage`, `bbcSounds`, `sounds`)
+selects `"bootHook"`. The selection flows from `config.jsonc` through
+`setup.sh` / `appstore/deploy.sh` -> `restore.sh` -> bundle `persist_method` and
+`/tmp/own/persist_method`; the bundle also carries `install_appstore` and
+`bootapp` from `setup.installAppstore` / `device.bootApp`, which the boot hook
+reapplies on every boot. Switching an already-hooked device to `"gated"`
+stages the backup without removing the existing boot hook; switching back to
+`"bootHook"` stops arming the gated wrapper.
 
 ## Store CLI and backups
 
@@ -77,6 +122,8 @@ busybox has no TLS).  See `appstore/README.md` ("PC CLI") and
 - `device.ip` - the NowTV/Roku IP (ECP on `:8060` and the appstore deploy);
   the IP given to `setup.sh` overrides it
 - `setup.installAppstore` - `setup.sh` also runs `appstore/deploy.sh`
+- `persistence.method` - `"bootHook"` (default) or `"gated"` backup; see
+  Persistence above
 - `listeners.externalTerm.enabled` / `.port` - opt-in root terminal (`netshd`; default port 2324, the workspace config uses 2325)
 - `device.ecpMode` / `device.developerMode` - optional, applied from the root
   shell without the remote: ECP mode (`limited`/`permissive`/`default`) and

@@ -15,13 +15,28 @@
   },
 
   "setup": {
-    // true: setup.sh also runs appstore/deploy.sh on the NowTV IP.
+    // true: setup.sh also runs appstore/deploy.sh on the NowTV IP. In
+    // persistence.method="bootHook" mode the boot hook re-runs the on-device
+    // store setup/install on every boot using this persisted setting.
     "installAppstore": true,
     // true: setup.sh asks you to reboot the device before the exploit run
     // (the DNS hijack must be up before the device resolves the hostname).
     // false (or --no-reboot on the command line): skip the prompt and
     // continue on the already-running device.
     "reboot": true
+  },
+
+  "persistence": {
+    // How persistent root is provided after a reboot:
+    //   "bootHook" (default): RootKu /nvram/bootloop_recovery.cfg eval hook.
+    //     Starts a main-namespace uid 0 shell on :8023 at boot; no app, DNS,
+    //     dev mode or PC needed. Its onboot.sh also follows the persisted
+    //     installAppstore and bootApp settings and re-runs the appstore
+    //     setup/install on every boot when installAppstore is true.
+    //   "gated": backup method. Stages the gated BBC Sounds 581836 package +
+    //     persist:/poc_local; opening BBC Sounds re-roots the device PC-free.
+    // Anything other than "gated" selects "bootHook".
+    "method": "bootHook"
   },
 
   "device": {
